@@ -216,7 +216,8 @@ fn disassemble_mem(opcode: u32, instr: u32) -> String {
 // Disassemble a PC-relative branch with an encoded displacement.
 fn disassemble_branch_imm(instr: u32) -> String {
     let op = (instr >> 22) & 0x1F;
-    let imm = sign_extend((instr & 0x3FFFFF) << 2, 22);
+    // The field counts instructions: sign-extend its 22 bits, then scale to bytes.
+    let imm = sign_extend(instr & 0x3FFFFF, 22).wrapping_mul(4);
     let Some(name) = branch_name(op) else {
         return format!("data {}", fmt_imm_hex(instr));
     };
@@ -456,6 +457,17 @@ mod tests {
         assert_eq!(disassemble(setbe), "setbe r31");
         let always = (OPC_COND_MOVE << 27) | (1 << 5) | 2;
         assert_eq!(disassemble(always), format!("data 0x{:08X}", always));
+    }
+
+    // Branch displacements beyond 2 MiB must keep their magnitude and sign: the
+    // 22-bit field is sign-extended before it is scaled to bytes.
+    #[test]
+    fn disassembles_far_branch_displacements() {
+        let branch = 12u32 << 27;
+        assert_eq!(disassemble(branch | 0x10_0000), "br 4194304");
+        assert_eq!(disassemble(branch | 0x08_0000), "br 2097152");
+        assert_eq!(disassemble(branch | 0x3F_FFFF), "br -4");
+        assert_eq!(disassemble(branch | 0x20_0000), "br -8388608");
     }
 
     // Keep the reserved alternate RFE encoding visible as raw data.

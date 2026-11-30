@@ -7,17 +7,23 @@
 //   single loads/stores, narrower stores are a compare-and-swap on the
 //   containing word, so no access tears and cores never contend on a lock.
 //   CPU accesses are naturally aligned, so none spans two words.
-// - Every guest-visible MMIO access holds `mmio_lock` for its whole duration
-//   (`mmio_transaction`), so multi-byte register accesses are not torn and
-//   device side effects (PS/2 pops, DMA command strobes) are serialized.
+// - The VGA buffers (pixel and tile framebuffers, tile map, sprite pixels)
+//   are storage with no side effects, so they are kept and accessed exactly
+//   like RAM (`WordBuffer`). A guest that draws from several cores stores to
+//   them as fast as it stores to RAM, and never queues behind a device.
+// - Every other guest-visible MMIO access holds `mmio_lock` for its whole
+//   duration (`mmio_transaction`), so multi-byte register accesses are not
+//   torn and device side effects (PS/2 pops, DMA command strobes) are
+//   serialized.
 // - Registers read every tick without `mmio_lock` (PIT reload, clock divider)
 //   are atomics that each MMIO transaction updates with a single store, so
 //   lock-free readers never see a partially written value.
 // - The graphics thread reads `VgaState` concurrently. It copies a VGA buffer
-//   under that buffer's lock, then draws the copy, so a guest store waits for
-//   the copy and not for the whole blit. It only writes the VGA status/frame
-//   registers, which are read-only to the guest; every other VGA register is
-//   written only by guest MMIO under `mmio_lock`.
+//   word by word and draws the copy. Guest stores do not wait for it, so a
+//   copy can hold part of an update the guest is in the middle of, as a
+//   display scanning out a framebuffer would. It only writes the VGA
+//   status/frame registers, which are read-only to the guest; every other VGA
+//   register is written only by guest MMIO under `mmio_lock`.
 // - Device tick state that only core 0 advances (PIT countdown, audio sample
 //   countdown) lives in atomics so the per-tick fast path takes no locks.
 // All atomics use SeqCst.
@@ -26,7 +32,7 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::Mutex;
 
 use crate::mouse::MouseQueue;
 
@@ -62,12 +68,10 @@ const IO_START: u32 = AUDIO_RING_BUFFER_START;
 
 const PIXEL_FRAME_BUFFER_START: u32 = 0x7FC_0000;
 const PIXEL_FRAME_BUFFER_SIZE: u32 = PIXEL_FRAME_WIDTH * PIXEL_FRAME_HEIGHT * 2;
-const PIXEL_FRAME_BUFFER_END: u32 = PIXEL_FRAME_BUFFER_START + PIXEL_FRAME_BUFFER_SIZE;
 // Two bytes per tile entry (index + color) in an 80x60 grid.
 const TILE_FRAME_BUFFER_SIZE: u32 = TILE_FB_WIDTH_TILES * TILE_FB_HEIGHT_TILES * 2;
 // Aligned down to a 4 KiB page below the pixel framebuffer for TLB mappings.
 const TILE_FRAME_BUFFER_START: u32 = (PIXEL_FRAME_BUFFER_START - TILE_FRAME_BUFFER_SIZE) & !0xFFF;
-const TILE_FRAME_BUFFER_END: u32 = TILE_FRAME_BUFFER_START + TILE_FRAME_BUFFER_SIZE;
 
 const PS2_STREAM: u32 = 0x7FE_5800;
 // Reading the PS/2 high byte pops the event (software reads it as a halfword).
@@ -111,10 +115,8 @@ const SPRITE_SCALE_END: u32 = SPRITE_SCALE_START + SPRITE_COUNT as u32;
 
 const TILE_MAP_START: u32 = 0x7FE_8000;
 const TILE_MAP_SIZE: u32 = 0x8000;
-const TILE_MAP_END: u32 = TILE_MAP_START + TILE_MAP_SIZE;
 const SPRITE_MAP_START: u32 = 0x7FF_0000;
 const SPRITE_MAP_SIZE: u32 = SPRITE_SIZE * SPRITE_COUNT as u32;
-const SPRITE_MAP_END: u32 = SPRITE_MAP_START + SPRITE_MAP_SIZE;
 
 // ---- SD DMA engine (register offsets within one SD block) --------------------
 const SD_BLOCK_SIZE: usize = 512;
@@ -170,19 +172,23 @@ fn with_byte(value: u32, offset: u32, byte: u8) -> u32 {
     (value & !(0xFF << shift)) | (u32::from(byte) << shift)
 }
 
-// Copy one guest store into a VGA buffer under a single write lock.
-// Returns false when the span is not entirely inside `[base, limit)`.
-fn write_locked_span(buf: &RwLock<Vec<u8>>, base: u32, limit: u32, addr: u32, data: &[u8]) -> bool {
-    let Some(end) = addr.checked_add(data.len() as u32) else {
-        return false;
-    };
-    if addr < base || end > limit {
-        return false;
+// Store guest bytes into `word` starting at its byte `offset`; they must fit
+// in the word. A full word is a single store; narrower stores merge into the
+// word with a compare-and-swap so a concurrent store to the word's other
+// bytes is never lost.
+fn store_word_bytes(word: &AtomicU32, offset: u32, data: &[u8]) {
+    if data.len() == 4 {
+        word.store(u32::from_le_bytes(data.try_into().unwrap()), Ordering::SeqCst);
+        return;
     }
-    let mut guard = buf.write().unwrap();
-    let off = (addr - base) as usize;
-    guard[off..off + data.len()].copy_from_slice(data);
-    true
+    let merge = |value: u32| {
+        let merged = data
+            .iter()
+            .enumerate()
+            .fold(value, |acc, (i, byte)| with_byte(acc, offset + i as u32, *byte));
+        Some(merged)
+    };
+    let _ = word.try_update(Ordering::SeqCst, Ordering::SeqCst, merge);
 }
 
 // Replace one byte of a 16-bit register. Only called under `mmio_lock`, and
@@ -230,12 +236,67 @@ struct DeviceClock {
     audio_sample_countdown: AtomicU32,
 }
 
+// A range of guest memory outside RAM that is plain storage: reads return
+// what was last stored and nothing else happens. It is laid out like RAM, as
+// SeqCst `AtomicU32` words with guest byte i of a word in bits 8i..8i+7, so
+// cores and the graphics thread use it concurrently without a lock.
+pub struct WordBuffer {
+    // Guest address of the first byte; a multiple of 4, so an aligned guest
+    // access lies in one word and `addr % 4` is its byte offset there.
+    base: u32,
+    words: Box<[AtomicU32]>,
+}
+
+impl WordBuffer {
+    // `size` bytes at guest address `base`, every byte reset to `fill`.
+    fn new(base: u32, size: u32, fill: u8) -> Self {
+        assert!(
+            base.is_multiple_of(4) && size.is_multiple_of(4),
+            "WordBuffer: base 0x{:08X} and size 0x{:X} must both be multiples of 4",
+            base,
+            size
+        );
+        let mut words = zeroed_atomic_words((size / 4) as usize);
+        if fill != 0 {
+            for word in words.iter_mut() {
+                *word.get_mut() = u32::from_le_bytes([fill; 4]);
+            }
+        }
+        WordBuffer { base, words }
+    }
+
+    // Size in guest bytes.
+    pub fn size_bytes(&self) -> usize {
+        self.words.len() * 4
+    }
+
+    // Whether guest address `addr` is inside the buffer.
+    fn contains(&self, addr: u32) -> bool {
+        (addr.wrapping_sub(self.base) as usize) < self.size_bytes()
+    }
+
+    // The word holding guest address `addr`, which must be inside the buffer.
+    fn word(&self, addr: u32) -> &AtomicU32 {
+        &self.words[((addr - self.base) / 4) as usize]
+    }
+
+    // The buffer's guest bytes, each word read once. Stores made while this
+    // runs may or may not be in the result.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.size_bytes());
+        for word in self.words.iter() {
+            bytes.extend_from_slice(&word.load(Ordering::SeqCst).to_le_bytes());
+        }
+        bytes
+    }
+}
+
 // VGA state shared between guest MMIO and the graphics thread.
 pub struct VgaState {
-    pub pixel_frame_buffer: RwLock<Vec<u8>>,
-    pub tile_frame_buffer: RwLock<Vec<u8>>,
-    pub tile_map: RwLock<Vec<u8>>,
-    pub sprite_pixels: RwLock<Vec<u8>>,
+    pub pixel_frame_buffer: WordBuffer,
+    pub tile_frame_buffer: WordBuffer,
+    pub tile_map: WordBuffer,
+    pub sprite_pixels: WordBuffer,
     // Per sprite: x in bits 15:0, y in bits 31:16 (signed 16-bit each).
     pub sprite_coords: [AtomicU32; SPRITE_COUNT],
     pub sprite_scales: [AtomicU8; SPRITE_COUNT],
@@ -253,11 +314,11 @@ pub struct VgaState {
 impl VgaState {
     fn new() -> Self {
         VgaState {
-            pixel_frame_buffer: RwLock::new(vec![0; PIXEL_FRAME_BUFFER_SIZE as usize]),
-            tile_frame_buffer: RwLock::new(vec![0; TILE_FRAME_BUFFER_SIZE as usize]),
-            tile_map: RwLock::new(vec![0; TILE_MAP_SIZE as usize]),
+            pixel_frame_buffer: WordBuffer::new(PIXEL_FRAME_BUFFER_START, PIXEL_FRAME_BUFFER_SIZE, 0),
+            tile_frame_buffer: WordBuffer::new(TILE_FRAME_BUFFER_START, TILE_FRAME_BUFFER_SIZE, 0),
+            tile_map: WordBuffer::new(TILE_MAP_START, TILE_MAP_SIZE, 0),
             // Sprite pixels reset to 0xFFFF, which is transparent.
-            sprite_pixels: RwLock::new(vec![0xFF; SPRITE_MAP_SIZE as usize]),
+            sprite_pixels: WordBuffer::new(SPRITE_MAP_START, SPRITE_MAP_SIZE, 0xFF),
             sprite_coords: std::array::from_fn(|_| AtomicU32::new(0)),
             sprite_scales: std::array::from_fn(|_| AtomicU8::new(0)),
             tile_hscroll: AtomicU16::new(0),
@@ -717,29 +778,23 @@ impl Memory {
         }
     }
 
-    // RAM word containing `addr` (which must be below IO_START).
-    fn ram_word(&self, addr: u32) -> &AtomicU32 {
-        &self.ram[(addr / 4) as usize]
+    // The VGA buffer containing `addr`, if any. The pixel framebuffer comes
+    // first: it takes nearly all of a drawing guest's stores.
+    fn vga_buffer(&self, addr: u32) -> Option<&WordBuffer> {
+        let vga = &self.vga;
+        [&vga.pixel_frame_buffer, &vga.tile_frame_buffer, &vga.tile_map, &vga.sprite_pixels]
+            .into_iter()
+            .find(|buffer| buffer.contains(addr))
     }
 
-    // Store guest bytes within one RAM word. A full aligned word is a single
-    // store; narrower stores merge into the word with a compare-and-swap so a
-    // concurrent store to the word's other bytes is never lost.
-    fn store_ram_bytes(&self, addr: u32, data: &[u8]) {
-        let word = self.ram_word(addr);
-        if data.len() == 4 {
-            word.store(u32::from_le_bytes(data.try_into().unwrap()), Ordering::SeqCst);
-            return;
+    // The word of plain storage containing `addr`: RAM or a VGA buffer. None
+    // for a device register, whose accesses go through `mmio_transaction`.
+    // Guest byte `addr % 4` of the word is the byte at `addr`.
+    fn storage_word(&self, addr: u32) -> Option<&AtomicU32> {
+        if addr < IO_START {
+            return Some(&self.ram[(addr / 4) as usize]);
         }
-        let offset = addr % 4;
-        let merge = |value: u32| {
-            let merged = data
-                .iter()
-                .enumerate()
-                .fold(value, |acc, (i, byte)| with_byte(acc, offset + i as u32, *byte));
-            Some(merged)
-        };
-        let _ = word.try_update(Ordering::SeqCst, Ordering::SeqCst, merge);
+        self.vga_buffer(addr).map(|buffer| buffer.word(addr))
     }
 
     // Warn when guest code reads the null physical address.
@@ -827,11 +882,11 @@ impl Memory {
 
     // Read one byte from RAM or MMIO.
     pub fn read(&self, addr: u32) -> u8 {
-        if addr >= IO_START {
+        let Some(word) = self.storage_word(addr) else {
             return self.mmio_transaction(|m| m.read_mmio_byte(addr));
-        }
+        };
         Self::warn_null_read(addr);
-        byte_of(self.ram_word(addr).load(Ordering::SeqCst), addr % 4)
+        byte_of(word.load(Ordering::SeqCst), addr % 4)
     }
 
     // Read an aligned little-endian halfword (the address is aligned down).
@@ -848,15 +903,15 @@ impl Memory {
         u32::from_le_bytes(bytes)
     }
 
-    // Read an aligned 2- or 4-byte value, which is either inside one RAM
-    // word or all MMIO.
+    // Read an aligned 2- or 4-byte value, which is either inside one word of
+    // storage or all device registers.
     fn read_aligned(&self, addr: u32, out: &mut [u8]) {
-        if addr >= IO_START {
+        let Some(word) = self.storage_word(addr) else {
             self.mmio_transaction(|m| m.read_mmio_bytes(addr, out));
             return;
-        }
+        };
         Self::warn_null_read(addr);
-        word_bytes(self.ram_word(addr).load(Ordering::SeqCst), addr % 4, out);
+        word_bytes(word.load(Ordering::SeqCst), addr % 4, out);
     }
 
     // Write one byte to RAM or MMIO.
@@ -874,22 +929,24 @@ impl Memory {
         self.write_aligned(addr & !3, &data.to_le_bytes());
     }
 
-    // Write an aligned value that is either inside one RAM word or all MMIO.
+    // Write an aligned value that is either inside one word of storage or
+    // all device registers.
     fn write_aligned(&self, addr: u32, data: &[u8]) {
-        if addr >= IO_START {
+        let Some(word) = self.storage_word(addr) else {
             self.mmio_transaction(|m| m.write_mmio_bytes(addr, data));
             return;
-        }
+        };
         Self::warn_null_write(addr, data[0]);
-        self.store_ram_bytes(addr, data);
+        store_word_bytes(word, addr % 4, data);
     }
 
     // Atomically replace the aligned word at `addr` with `update(old)` and
-    // return the old value. RAM uses a compare-and-swap loop (so `update` may
-    // run more than once); MMIO holds `mmio_lock` across the read and write.
+    // return the old value. Storage uses a compare-and-swap loop (so `update`
+    // may run more than once); a device register holds `mmio_lock` across the
+    // read and write.
     pub fn atomic_update_u32(&self, addr: u32, update: impl Fn(u32) -> u32) -> u32 {
         let addr = addr & !3;
-        if addr >= IO_START {
+        let Some(word) = self.storage_word(addr) else {
             return self.mmio_transaction(|m| {
                 let mut prev = [0; 4];
                 m.read_mmio_bytes(addr, &mut prev);
@@ -897,9 +954,8 @@ impl Memory {
                 m.write_mmio_bytes(addr, &update(prev).to_le_bytes());
                 prev
             });
-        }
-        self.ram_word(addr)
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| Some(update(prev)))
+        };
+        word.try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| Some(update(prev)))
             .unwrap()
     }
 
@@ -907,9 +963,14 @@ impl Memory {
 
     // Read a contiguous physical range byte by byte (an aligned RAM word is
     // read with one load). Used by SD DMA, which moves aligned words.
+    //
+    // Only RAM takes the one-load path. A beat to or from a VGA buffer moves
+    // a byte at a time, as it did while those buffers were device memory: a
+    // core that looks at the word in the middle of a beat can see it half
+    // moved, and docs/mem_map.md does not say that a beat is atomic.
     pub fn read_phys_range(&self, addr: u32, out: &mut [u8]) {
         if out.len() == 4 && addr.is_multiple_of(4) && addr < IO_START {
-            word_bytes(self.ram_word(addr).load(Ordering::SeqCst), 0, out);
+            word_bytes(self.ram[(addr / 4) as usize].load(Ordering::SeqCst), 0, out);
             return;
         }
         for (i, slot) in out.iter_mut().enumerate() {
@@ -920,7 +981,7 @@ impl Memory {
     // Write a contiguous physical range; see `read_phys_range`.
     pub fn write_phys_range(&self, addr: u32, data: &[u8]) {
         if data.len() == 4 && addr.is_multiple_of(4) && addr < IO_START {
-            self.store_ram_bytes(addr, data);
+            store_word_bytes(&self.ram[(addr / 4) as usize], 0, data);
             return;
         }
         for (i, byte) in data.iter().enumerate() {
@@ -930,10 +991,13 @@ impl Memory {
 
     // ---- MMIO --------------------------------------------------------------
 
-    // Run one guest-visible MMIO access under `mmio_lock`. Afterwards the
-    // audio device recovers from underrun if refilled and raises its
-    // interrupt if the access crossed into low water, so multi-byte writes are
-    // judged on their final value, never an intermediate byte.
+    // Run one guest-visible device-register access under `mmio_lock`.
+    // Afterwards the audio device recovers from underrun if refilled and
+    // raises its interrupt if the access crossed into low water, so multi-byte
+    // writes are judged on their final value, never an intermediate byte.
+    // (The VGA buffers never get here: see `storage_word`. A store to one
+    // cannot change what the audio device holds, so skipping this for them
+    // changes nothing the guest can see.)
     fn mmio_transaction<R>(&self, access: impl FnOnce(&Self) -> R) -> R {
         let _guard = self.mmio_lock.lock().unwrap();
         let was_low_water = self.audio.lock().unwrap().low_water();
@@ -965,8 +1029,7 @@ impl Memory {
     }
 
     // Write contiguous MMIO bytes. Caller holds `mmio_lock`. Writes that fall
-    // inside one lock-free register are applied with a single store. A store
-    // that stays inside one framebuffer takes that buffer's lock once.
+    // inside one lock-free register are applied with a single store.
     fn write_mmio_bytes(&self, addr: u32, data: &[u8]) {
         if let Some((reg, base)) = self.lockfree_register(addr)
             && addr + data.len() as u32 <= base + 4 {
@@ -977,21 +1040,14 @@ impl Memory {
                 reg.store(value, Ordering::SeqCst);
                 return;
             }
-        let vga = &self.vga;
-        if write_locked_span(&vga.pixel_frame_buffer, PIXEL_FRAME_BUFFER_START, PIXEL_FRAME_BUFFER_END, addr, data)
-            || write_locked_span(&vga.tile_frame_buffer, TILE_FRAME_BUFFER_START, TILE_FRAME_BUFFER_END, addr, data)
-            || write_locked_span(&vga.tile_map, TILE_MAP_START, TILE_MAP_END, addr, data)
-            || write_locked_span(&vga.sprite_pixels, SPRITE_MAP_START, SPRITE_MAP_END, addr, data)
-        {
-            return;
-        }
         for (i, byte) in data.iter().enumerate() {
             self.write_mmio_byte(addr + i as u32, *byte);
         }
     }
 
-    // Decode one MMIO byte read. Unmapped addresses stop the emulator because
-    // they indicate a guest bug that real hardware would not report.
+    // Decode one device-register byte read (the VGA buffers are storage and
+    // are read through `storage_word`). Unmapped addresses stop the emulator
+    // because they indicate a guest bug that real hardware would not report.
     fn read_mmio_byte(&self, addr: u32) -> u8 {
         let vga = &self.vga;
         match addr {
@@ -1000,18 +1056,6 @@ impl Memory {
             }
             AUDIO_REGS_START..AUDIO_REGS_END => {
                 self.audio.lock().unwrap().read_reg_byte(addr - AUDIO_REGS_START)
-            }
-            TILE_FRAME_BUFFER_START..TILE_FRAME_BUFFER_END => {
-                vga.tile_frame_buffer.read().unwrap()[(addr - TILE_FRAME_BUFFER_START) as usize]
-            }
-            PIXEL_FRAME_BUFFER_START..PIXEL_FRAME_BUFFER_END => {
-                vga.pixel_frame_buffer.read().unwrap()[(addr - PIXEL_FRAME_BUFFER_START) as usize]
-            }
-            TILE_MAP_START..TILE_MAP_END => {
-                vga.tile_map.read().unwrap()[(addr - TILE_MAP_START) as usize]
-            }
-            SPRITE_MAP_START..SPRITE_MAP_END => {
-                vga.sprite_pixels.read().unwrap()[(addr - SPRITE_MAP_START) as usize]
             }
             SPRITE_REGISTERS_START..SPRITE_REGISTERS_END => {
                 let offset = addr - SPRITE_REGISTERS_START;
@@ -1076,8 +1120,9 @@ impl Memory {
         }
     }
 
-    // Apply one MMIO byte write. Writes to read-only or unmapped registers
-    // stop the emulator because they indicate a guest bug.
+    // Apply one device-register byte write (see `read_mmio_byte`). Writes to
+    // read-only or unmapped registers stop the emulator because they indicate
+    // a guest bug.
     fn write_mmio_byte(&self, addr: u32, data: u8) {
         let vga = &self.vga;
         match addr {
@@ -1086,20 +1131,6 @@ impl Memory {
             }
             AUDIO_REGS_START..AUDIO_REGS_END => {
                 self.audio.lock().unwrap().write_reg_byte(addr - AUDIO_REGS_START, data)
-            }
-            TILE_FRAME_BUFFER_START..TILE_FRAME_BUFFER_END => {
-                vga.tile_frame_buffer.write().unwrap()[(addr - TILE_FRAME_BUFFER_START) as usize] =
-                    data
-            }
-            PIXEL_FRAME_BUFFER_START..PIXEL_FRAME_BUFFER_END => {
-                vga.pixel_frame_buffer.write().unwrap()
-                    [(addr - PIXEL_FRAME_BUFFER_START) as usize] = data
-            }
-            TILE_MAP_START..TILE_MAP_END => {
-                vga.tile_map.write().unwrap()[(addr - TILE_MAP_START) as usize] = data
-            }
-            SPRITE_MAP_START..SPRITE_MAP_END => {
-                vga.sprite_pixels.write().unwrap()[(addr - SPRITE_MAP_START) as usize] = data
             }
             SPRITE_REGISTERS_START..SPRITE_REGISTERS_END => {
                 let offset = addr - SPRITE_REGISTERS_START;
@@ -1297,9 +1328,15 @@ Summary:
 - Verifies PIT reload and pending interrupt atomics preserve MMIO behavior.
 - Verifies audio interrupt edges are detected for every MMIO write width.
 - Verifies the sprite map holds exactly the 16 sprites from docs/mem_map.md.
+- Verifies the VGA buffers behave as storage: they round-trip like RAM, a
+  store does not wait for the device lock, and concurrent narrow stores to
+  one word are not lost.
 */
 mod tests {
     use super::*;
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
 
     // Preserve the original image length when no later writes extend it.
     #[test]
@@ -1485,9 +1522,100 @@ mod tests {
     #[test]
     fn sprite_map_matches_mem_map() {
         let memory = Memory::new(HashMap::new(), false, 1);
-        assert_eq!(memory.vga().sprite_pixels.read().unwrap().len(), 16 * 32 * 32 * 2);
-        memory.write(SPRITE_MAP_END - 1, 0x12);
-        assert_eq!(memory.read(SPRITE_MAP_END - 1), 0x12);
+        assert_eq!(memory.vga().sprite_pixels.size_bytes(), 16 * 32 * 32 * 2);
+        let last = SPRITE_MAP_START + SPRITE_MAP_SIZE - 1;
+        memory.write(last, 0x12);
+        assert_eq!(memory.read(last), 0x12);
+    }
+
+    // The VGA buffers are storage: every access width round-trips, narrow
+    // stores merge into their word, and the atomic update works on them.
+    #[test]
+    fn vga_buffers_store_like_ram() {
+        let memory = Memory::new(HashMap::new(), false, 1);
+        for base in [PIXEL_FRAME_BUFFER_START, TILE_FRAME_BUFFER_START, TILE_MAP_START] {
+            let addr = base + 0x40;
+            assert_eq!(memory.read_u32(addr), 0, "buffer at 0x{:08X} must reset to zero", base);
+            memory.write_u32(addr, 0x1122_3344);
+            memory.write(addr + 1, 0xAB);
+            memory.write_u16(addr + 2, 0xCDEF);
+            assert_eq!(memory.read_u32(addr), 0xCDEF_AB44);
+            assert_eq!(memory.read(addr + 3), 0xCD);
+            assert_eq!(memory.atomic_update_u32(addr, |v| v.wrapping_add(1)), 0xCDEF_AB44);
+            assert_eq!(memory.read_u16(addr), 0xAB45);
+            assert_eq!(memory.read_u32(addr + 4), 0, "a store must not touch the next word");
+        }
+        // The graphics thread's copy sees the same bytes at the same offsets.
+        let copy = memory.vga().pixel_frame_buffer.snapshot();
+        assert_eq!(copy.len(), (PIXEL_FRAME_WIDTH * PIXEL_FRAME_HEIGHT * 2) as usize);
+        assert_eq!(copy[0x40..0x44], [0x45, 0xAB, 0xEF, 0xCD]);
+        // An SD DMA beat reaches the buffers through the range helpers.
+        let beat = PIXEL_FRAME_BUFFER_START + 0x80;
+        memory.write_phys_range(beat, &[0x10, 0x20, 0x30, 0x40]);
+        assert_eq!(memory.read_u32(beat), 0x4030_2010);
+        let mut back = [0; 4];
+        memory.read_phys_range(beat, &mut back);
+        assert_eq!(back, [0x10, 0x20, 0x30, 0x40]);
+    }
+
+    // docs/mem_map.md: sprite pixels reset to 0xFFFF (transparent).
+    #[test]
+    fn sprite_pixels_reset_to_transparent() {
+        let memory = Memory::new(HashMap::new(), false, 1);
+        assert_eq!(memory.read_u16(SPRITE_MAP_START), 0xFFFF);
+        assert_eq!(memory.read_u32(SPRITE_MAP_START + SPRITE_MAP_SIZE - 4), 0xFFFF_FFFF);
+        assert!(memory.vga().sprite_pixels.snapshot().iter().all(|byte| *byte == 0xFF));
+    }
+
+    // A framebuffer store must not queue behind device registers: a guest
+    // that draws from several cores would otherwise run them one at a time.
+    // The store runs on another thread so that a regression fails this test
+    // instead of deadlocking it.
+    #[test]
+    fn framebuffer_store_does_not_wait_for_mmio_lock() {
+        let memory = Arc::new(Memory::new(HashMap::new(), false, 1));
+        let guard = memory.mmio_lock.lock().unwrap();
+        let (done, finished) = mpsc::channel();
+        let writer = {
+            let memory = Arc::clone(&memory);
+            thread::spawn(move || {
+                memory.write_u16(PIXEL_FRAME_BUFFER_START + 2, 0x0ABC);
+                let _ = done.send(memory.read_u16(PIXEL_FRAME_BUFFER_START + 2));
+            })
+        };
+        let seen = finished.recv_timeout(Duration::from_secs(10));
+        drop(guard);
+        writer.join().unwrap();
+        assert_eq!(seen, Ok(0x0ABC), "the store did not finish while mmio_lock was held");
+    }
+
+    // Two cores storing the two pixels of one framebuffer word must never
+    // undo each other's store (a narrow store is a merge into the word).
+    #[test]
+    fn concurrent_pixel_stores_in_one_word_do_not_lose_updates() {
+        let memory = Arc::new(Memory::new(HashMap::new(), false, 1));
+        let writers: Vec<_> = [0u32, 2]
+            .into_iter()
+            .map(|offset| {
+                let memory = Arc::clone(&memory);
+                thread::spawn(move || {
+                    let addr = PIXEL_FRAME_BUFFER_START + 0x100 + offset;
+                    let mut lost = 0;
+                    for value in 0..50_000u16 {
+                        memory.write_u16(addr, value);
+                        // Only this thread stores to this pixel.
+                        if memory.read_u16(addr) != value {
+                            lost += 1;
+                        }
+                    }
+                    lost
+                })
+            })
+            .collect();
+        for writer in writers {
+            assert_eq!(writer.join().unwrap(), 0, "a pixel store was overwritten by its neighbor's");
+        }
+        assert_eq!(memory.read_u32(PIXEL_FRAME_BUFFER_START + 0x100), 0xC34F_C34F);
     }
 
     // Map the audio ring immediately below its control-register window.

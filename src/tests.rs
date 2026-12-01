@@ -770,3 +770,17 @@ fn cmov_cc() {
 fn cond_move_invalid() {
     run_test("tests/asm/cond_move_invalid.s", 3);
 }
+
+// `--max-cycles N` stops a core after N ticks (README). The fixture halts on
+// its fourth tick, so a budget of 4 lets it finish and a budget of 3 does
+// not: the run then has no result.
+#[test]
+fn max_cycles_is_the_number_of_ticks_run() {
+    let hex = assemble("tests/asm/tick_budget.s", "", &[]);
+    let with_budget = |max_cycles| {
+        run_hex(&hex, &RunConfig { max_cycles, ..RunConfig::default() }).result
+    };
+    assert_eq!(with_budget(4), Some(3), "four ticks are enough to reach the halt");
+    assert_eq!(with_budget(3), None, "a budget of 3 must stop the core before its fourth tick");
+    assert_eq!(with_budget(1), None, "a budget of 1 must stop the core after one tick");
+}

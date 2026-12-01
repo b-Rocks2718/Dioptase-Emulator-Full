@@ -190,6 +190,14 @@ struct CoreExit {
     profile: Option<CoreProfile>,
 }
 
+// Whether a core that has run `ticks` ticks has used up a budget of
+// `max_cycles` ticks (0 means no limit). Checked after each tick, so the core
+// stops after exactly `max_cycles` of them; `>` here let one more tick run
+// and could never be true for a budget of u32::MAX.
+fn budget_spent(ticks: u32, max_cycles: u32) -> bool {
+    max_cycles != 0 && ticks >= max_cycles
+}
+
 // Tick one core until a halt, the cycle budget, or another core's stop.
 fn run_core(
     mut cpu: Emulator,
@@ -215,7 +223,7 @@ fn run_core(
             shared.stop.store(true, Ordering::SeqCst);
             break;
         }
-        if max_cycles != 0 && cpu.count > max_cycles {
+        if budget_spent(cpu.count, max_cycles) {
             shared.stop.store(true, Ordering::SeqCst);
             break;
         }
@@ -328,4 +336,27 @@ pub fn run_program(
         memory,
         profiles,
     })
+}
+
+#[cfg(test)]
+// The tick budget's boundaries, including the largest budget, which a run
+// cannot reach in a test.
+mod tests {
+    use super::budget_spent;
+
+    #[test]
+    fn budget_is_spent_after_exactly_that_many_ticks() {
+        assert!(!budget_spent(0, 1));
+        assert!(budget_spent(1, 1));
+        assert!(!budget_spent(9_999, 10_000));
+        assert!(budget_spent(10_000, 10_000));
+        assert!(!budget_spent(u32::MAX - 1, u32::MAX));
+        assert!(budget_spent(u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn zero_budget_is_unlimited() {
+        assert!(!budget_spent(0, 0));
+        assert!(!budget_spent(u32::MAX, 0));
+    }
 }

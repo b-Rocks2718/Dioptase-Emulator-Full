@@ -63,10 +63,11 @@ fn take_chunk(remaining: &mut i32) -> i8 {
 // Merge rule: a motion-only event (same buttons as the previously accepted
 // event) may be added into the newest queued event when that event is also
 // motion-only, is not the oldest event, and the sums fit in a signed byte.
-// The oldest event is excluded because the guest may be partway through a
-// 32-bit read of it (byte 0 peeks, byte 3 pops); changing it between those
-// byte reads would tear the event. Only the guest pops, so the oldest
-// event's bytes are stable until byte 3 is read.
+// The oldest event is excluded because a guest that reads the stream a byte
+// at a time may be partway through it (bytes 0..2 peek, byte 3 pops);
+// changing it between those loads would tear the event. Only the guest pops,
+// so the oldest event's bytes are stable until byte 3 is read. (An aligned
+// word load takes the whole event in one step; see Memory::read_mmio_bytes.)
 #[derive(Default)]
 pub struct MouseQueue {
     events: VecDeque<MouseEvent>,

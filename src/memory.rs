@@ -1077,6 +1077,20 @@ impl Memory {
             }
             return;
         }
+        // A full-width read of an input stream takes its event with one
+        // queue operation. Read a byte at a time, the low bytes peek and the
+        // last byte pops, each under its own queue lock, and the host thread
+        // that queues events does not take `mmio_lock`. An event that
+        // arrived between the peek of an empty stream and the pop was then
+        // consumed while the guest saw only its top byte.
+        if addr == PS2_STREAM && out.len() == 2 && !self.use_uart_rx {
+            out.copy_from_slice(&self.pop_input().to_le_bytes());
+            return;
+        }
+        if addr == MOUSE_STREAM_START && out.len() == 4 {
+            out.copy_from_slice(&self.pop_mouse().to_le_bytes());
+            return;
+        }
         for (i, slot) in out.iter_mut().enumerate() {
             *slot = self.read_mmio_byte(addr + i as u32);
         }
@@ -1121,15 +1135,16 @@ impl Memory {
             SD2_DMA_START..SD2_DMA_END => {
                 self.sd_cards[1].lock().unwrap().read_reg_byte(addr - SD2_DMA_START)
             }
-            // Software reads the PS/2 stream as a halfword: the low byte
-            // peeks and reading the high byte pops the event.
+            // Byte loads of the PS/2 stream: the low byte peeks and the
+            // high byte pops the event. A halfword load, which is how
+            // software reads the stream, pops once in `read_mmio_bytes`.
             PS2_STREAM if !self.use_uart_rx => {
                 self.input.lock().unwrap().front().copied().unwrap_or(0) as u8
             }
             PS2_STREAM_HIGH if !self.use_uart_rx => (self.pop_input() >> 8) as u8,
             PS2_STREAM | PS2_STREAM_HIGH => 0,
-            // Byte 3 pops; the other bytes peek, so an aligned word load
-            // returns one whole event and consumes it.
+            // Byte loads of the mouse stream: byte 3 pops and the others
+            // peek. An aligned word load pops once in `read_mmio_bytes`.
             MOUSE_STREAM_POP => (self.pop_mouse() >> 24) as u8,
             MOUSE_STREAM_START..MOUSE_STREAM_POP => {
                 self.mouse.lock().unwrap().peek_byte(addr - MOUSE_STREAM_START)
@@ -1400,6 +1415,8 @@ Summary:
 - Verifies PIT reload and pending interrupt atomics preserve MMIO behavior.
 - Verifies audio interrupt edges are detected for every MMIO write width.
 - Verifies the sprite map holds exactly the 16 sprites from docs/mem_map.md.
+- Verifies a full-width read of the keyboard or mouse stream takes one whole
+  event, also when the event arrives while the read is under way.
 - Verifies the VGA buffers behave as storage: they round-trip like RAM, a
   store does not wait for the device lock, and concurrent narrow stores to
   one word are not lost.
@@ -1994,6 +2011,110 @@ mod tests {
         assert_eq!(memory.read_u32(MOUSE_STREAM_START), 0x0000_0008);
         assert!(!memory.has_pending_mouse());
         assert_eq!(memory.read_u32(MOUSE_STREAM_START), 0);
+    }
+
+    // A guest halfword load at the keyboard stream returns one whole event
+    // and consumes it. Byte loads keep their meaning: the low byte peeks and
+    // the high byte pops.
+    #[test]
+    fn ps2_stream_halfword_read_pops_one_event() {
+        let memory = Memory::new(HashMap::new(), false, 1);
+        assert_eq!(memory.read_u16(PS2_STREAM), 0);
+        assert!(!memory.has_pending_input());
+
+        memory.push_input(0x0161);
+        memory.push_input(0x0062);
+        assert_eq!(memory.read_u16(PS2_STREAM), 0x0161);
+        assert!(memory.has_pending_input());
+
+        assert_eq!(memory.read(PS2_STREAM), 0x62);
+        assert!(memory.has_pending_input(), "the low byte only peeks");
+        assert_eq!(memory.read(PS2_STREAM_HIGH), 0x00);
+        assert!(!memory.has_pending_input(), "the high byte pops");
+        assert_eq!(memory.read_u16(PS2_STREAM), 0);
+    }
+
+    // How long the stream tests below wait for one event before giving up.
+    const STREAM_EVENT_TIMEOUT: Duration = Duration::from_secs(20);
+
+    // Events each stream test sends. The reader polls an empty stream nearly
+    // all the time, so most of them arrive in the middle of a guest read.
+    const STREAM_EVENTS: u32 = 200_000;
+
+    // An event that reaches an empty keyboard stream while the guest is in
+    // the middle of a halfword read must be seen whole by that read or by a
+    // later one. Read a byte at a time under separate queue locks, the low
+    // byte saw the stream empty and the high byte then popped the new event,
+    // so the guest got 0x__00 and the key was gone.
+    #[test]
+    fn ps2_stream_halfword_read_never_tears_an_arriving_event() {
+        let memory = Arc::new(Memory::new(HashMap::new(), false, 1));
+        let host = Arc::clone(&memory);
+        // Every event has a nonzero high byte, so a torn read is not 0.
+        let event = |i: u32| 0x0100 | (i % 255 + 1) as u16;
+        let pusher = thread::spawn(move || {
+            for i in 0..STREAM_EVENTS {
+                host.push_input(event(i));
+                let sent = std::time::Instant::now();
+                while host.has_pending_input() && sent.elapsed() < STREAM_EVENT_TIMEOUT {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let mut next = 0;
+        let mut last = std::time::Instant::now();
+        while next < STREAM_EVENTS && last.elapsed() < STREAM_EVENT_TIMEOUT {
+            let value = memory.read_u16(PS2_STREAM);
+            if value != 0 {
+                assert_eq!(
+                    value,
+                    event(next),
+                    "event {next} of {STREAM_EVENTS} reached the guest torn or out of order"
+                );
+                next += 1;
+                last = std::time::Instant::now();
+            }
+        }
+        pusher.join().unwrap();
+        assert_eq!(next, STREAM_EVENTS, "an event was consumed without reaching the guest");
+    }
+
+    // The same for the mouse stream, whose word load peeks bytes 0..2 and
+    // pops on byte 3: a torn read gave the guest only the wheel byte.
+    #[test]
+    fn mouse_stream_word_read_never_tears_an_arriving_event() {
+        let memory = Arc::new(Memory::new(HashMap::new(), false, 1));
+        let host = Arc::clone(&memory);
+        // Nonzero motion on every axis, so a torn read is not 0. The queue
+        // is empty at every push, so no two events are merged.
+        let motion = |i: u32| ((i % 100) as i32 + 1, -((i % 50) as i32) - 1, (i % 7) as i32 + 1);
+        let pusher = thread::spawn(move || {
+            for i in 0..STREAM_EVENTS {
+                let (dx, dy, wheel) = motion(i);
+                host.push_mouse(0, dx, dy, wheel);
+                let sent = std::time::Instant::now();
+                while host.has_pending_mouse() && sent.elapsed() < STREAM_EVENT_TIMEOUT {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let mut next = 0;
+        let mut last = std::time::Instant::now();
+        while next < STREAM_EVENTS && last.elapsed() < STREAM_EVENT_TIMEOUT {
+            let value = memory.read_u32(MOUSE_STREAM_START);
+            if value != 0 {
+                let (dx, dy, wheel) = motion(next);
+                assert_eq!(
+                    value,
+                    crate::mouse::encode_mouse_event(0, dx as i8, dy as i8, wheel as i8),
+                    "event {next} of {STREAM_EVENTS} reached the guest torn or out of order"
+                );
+                next += 1;
+                last = std::time::Instant::now();
+            }
+        }
+        pusher.join().unwrap();
+        assert_eq!(next, STREAM_EVENTS, "an event was consumed without reaching the guest");
     }
 
     // Both bytes of the keyboard stream are input-only; the high byte used

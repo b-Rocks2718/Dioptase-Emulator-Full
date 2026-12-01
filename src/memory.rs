@@ -861,9 +861,14 @@ impl Memory {
         &self.vga
     }
 
-    // Queue a host key event for the guest (PS/2 stream or UART RX).
+    // Queue a host key event for the guest (PS/2 stream or UART RX). The
+    // flag is published while the queue is still locked, as `pop_input` does:
+    // published after the lock was released, a pop that emptied the queue in
+    // between cleared the flag first, and this store then left it set over an
+    // empty queue (an interrupt with no key behind it).
     pub fn push_input(&self, event: u16) {
-        self.input.lock().unwrap().push_back(event);
+        let mut queue = self.input.lock().unwrap();
+        queue.push_back(event);
         self.input_pending.store(true, Ordering::SeqCst);
     }
 
@@ -1416,7 +1421,8 @@ Summary:
 - Verifies audio interrupt edges are detected for every MMIO write width.
 - Verifies the sprite map holds exactly the 16 sprites from docs/mem_map.md.
 - Verifies a full-width read of the keyboard or mouse stream takes one whole
-  event, also when the event arrives while the read is under way.
+  event, also when the event arrives while the read is under way, and that
+  the keyboard's pending flag is clear whenever its queue is empty.
 - Verifies the VGA buffers behave as storage: they round-trip like RAM, a
   store does not wait for the device lock, and concurrent narrow stores to
   one word are not lost.
@@ -2115,6 +2121,51 @@ mod tests {
         }
         pusher.join().unwrap();
         assert_eq!(next, STREAM_EVENTS, "an event was consumed without reaching the guest");
+    }
+
+    // The keyboard's pending flag is what raises its interrupt, so it must
+    // not stay set over an empty queue. Both sides publish it while they hold
+    // the queue lock. When the push published it after letting go of the
+    // lock, a pop that emptied the queue in between cleared the flag first
+    // and the push then set it for an event that was already gone.
+    //
+    // Each round the reader polls until it has the event and then stops, so
+    // nothing clears a wrong flag before the check.
+    #[test]
+    fn input_pending_flag_never_outlives_its_event() {
+        const ROUNDS: u32 = 1_000_000;
+        let memory = Arc::new(Memory::new(HashMap::new(), false, 1));
+        let host = Arc::clone(&memory);
+        // Round the reader may poll for, and the last round it finished.
+        let polling = Arc::new(AtomicU32::new(0));
+        let taken = Arc::new(AtomicU32::new(0));
+        let (reader_polling, reader_taken) = (Arc::clone(&polling), Arc::clone(&taken));
+        let reader = thread::spawn(move || {
+            for round in 1..=ROUNDS {
+                while reader_polling.load(Ordering::SeqCst) != round {
+                    std::hint::spin_loop();
+                }
+                let started = std::time::Instant::now();
+                while memory.read_u16(PS2_STREAM) == 0 {
+                    assert!(started.elapsed() < STREAM_EVENT_TIMEOUT, "round {round}: no event");
+                }
+                reader_taken.store(round, Ordering::SeqCst);
+            }
+        });
+        for round in 1..=ROUNDS {
+            polling.store(round, Ordering::SeqCst);
+            host.push_input(0x0161);
+            let sent = std::time::Instant::now();
+            while taken.load(Ordering::SeqCst) != round {
+                assert!(sent.elapsed() < STREAM_EVENT_TIMEOUT, "round {round}: event not taken");
+                std::hint::spin_loop();
+            }
+            assert!(
+                !host.has_pending_input(),
+                "round {round}: the queue is empty but the pending flag is set"
+            );
+        }
+        reader.join().unwrap();
     }
 
     // Both bytes of the keyboard stream are input-only; the high byte used

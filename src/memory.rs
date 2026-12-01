@@ -1066,6 +1066,17 @@ impl Memory {
 
     // Read contiguous MMIO bytes. Caller holds `mmio_lock`.
     fn read_mmio_bytes(&self, addr: u32, out: &mut [u8]) {
+        // The frame counter is advanced by the display thread, which does
+        // not take `mmio_lock`. Load it once for the whole access: read a
+        // byte at a time, a carry between two loads gives the guest a value
+        // the counter never held (0x01FF on the way from 0x00FF to 0x0100).
+        if addr >= VGA_FRAME_REGISTER_START && addr + out.len() as u32 <= VGA_FRAME_REGISTER_END {
+            let frame = self.vga.frame.load(Ordering::SeqCst);
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = byte_of(frame, addr - VGA_FRAME_REGISTER_START + i as u32);
+            }
+            return;
+        }
         for (i, slot) in out.iter_mut().enumerate() {
             *slot = self.read_mmio_byte(addr + i as u32);
         }
@@ -1675,6 +1686,31 @@ mod tests {
         let mut back = [0; 4];
         memory.read_phys_range(beat, &mut back);
         assert_eq!(back, [0x10, 0x20, 0x30, 0x40]);
+    }
+
+    // A guest that reads the frame counter as a word must get a value the
+    // counter held. The display thread advances it without `mmio_lock`, and
+    // four separate byte loads could straddle a carry: the reader below would
+    // then see the counter go backwards.
+    #[test]
+    fn frame_counter_word_read_is_one_load() {
+        let memory = Arc::new(Memory::new(HashMap::new(), false, 1));
+        let display = {
+            let memory = Arc::clone(&memory);
+            thread::spawn(move || {
+                for _ in 0..2_000_000 {
+                    memory.vga().frame.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let mut last = 0;
+        while !display.is_finished() {
+            let now = memory.read_u32(VGA_FRAME_REGISTER_START);
+            assert!(now >= last, "frame counter read 0x{:08X} after 0x{:08X}", now, last);
+            last = now;
+        }
+        display.join().unwrap();
+        assert_eq!(memory.read_u32(VGA_FRAME_REGISTER_START), 2_000_000);
     }
 
     // docs/mem_map.md: sprite pixels reset to 0xFFFF (transparent).

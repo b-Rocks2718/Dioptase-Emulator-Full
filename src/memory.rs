@@ -1353,8 +1353,15 @@ impl Memory {
         }
     }
 
-    // Advance the PIT; returns true when the timer interrupt fires. When the
-    // countdown reaches 0 it reloads from PIT_RELOAD (if nonzero) and fires.
+    // Advance the PIT by one tick; returns true when the timer interrupt
+    // fires. docs/mem_map.md: a reload of `n` gives an interrupt every `n`
+    // clock cycles. The tick that fires is the first of the next period, so
+    // `n - 1` more ticks pass before the countdown is 0 again (a reload of 1
+    // fires on every tick). A reload of 0 leaves the timer stopped.
+    //
+    // Not specified by the document, and left as they were: a stopped timer
+    // fires on the first tick after a nonzero reload is written, and a reload
+    // written while a period is running applies from the next period.
     pub fn tick_pit(&self, clock: &mut DeviceClock) -> bool {
         if clock.pit_countdown != 0 {
             clock.pit_countdown -= 1;
@@ -1364,7 +1371,7 @@ impl Memory {
         if reload == 0 {
             return false;
         }
-        clock.pit_countdown = reload;
+        clock.pit_countdown = reload - 1;
         true
     }
 
@@ -1566,7 +1573,13 @@ mod tests {
         assert_eq!(memory.read_u16(0x0000_1000), 0xDDCC);
     }
 
-    // Apply the most recently written PIT reload value on the next timer cycle.
+    // Device ticks, counted from 1, on which the PIT fires during `ticks`.
+    fn pit_fire_ticks(memory: &Memory, clock: &mut DeviceClock, ticks: u32) -> Vec<u32> {
+        (1..=ticks).filter(|_| memory.tick_pit(clock)).collect()
+    }
+
+    // A reload written while a period is running applies from the next
+    // period: the one under way still ends at its own length.
     #[test]
     fn pit_tick_uses_latest_written_reload() {
         let memory = Memory::new(HashMap::new(), false, 1);
@@ -1574,9 +1587,46 @@ mod tests {
         let mut clock = DeviceClock::default();
         memory.write_u32(PIT_START, 3);
 
-        assert!(memory.tick_pit(&mut clock));
-        assert_eq!(clock.pit_countdown, 3);
+        assert!(memory.tick_pit(&mut clock), "an idle timer starts on the next tick");
         assert_eq!(memory.read_u32(PIT_START), 3);
+
+        memory.write_u32(PIT_START, 5);
+        assert_eq!(memory.read_u32(PIT_START), 5);
+        assert_eq!(pit_fire_ticks(&memory, &mut clock, 13), [3, 8, 13]);
+    }
+
+    // docs/mem_map.md: a reload of n gives an interrupt every n clock cycles,
+    // so a reload of 1 fires on every tick.
+    #[test]
+    fn pit_fires_every_reload_ticks() {
+        for reload in [1, 2, 3, 7, 1000] {
+            let memory = Memory::new(HashMap::new(), false, 1);
+            let mut clock = DeviceClock::default();
+            memory.write_u32(PIT_START, reload);
+
+            let fired = pit_fire_ticks(&memory, &mut clock, 5 * reload);
+            assert_eq!(fired.len(), 5, "reload {reload}: fired on ticks {fired:?}");
+            for pair in fired.windows(2) {
+                assert_eq!(
+                    pair[1] - pair[0],
+                    reload,
+                    "reload {reload}: fired on ticks {fired:?}"
+                );
+            }
+        }
+    }
+
+    // A reload of 0 stops the timer.
+    #[test]
+    fn pit_reload_zero_never_fires() {
+        let memory = Memory::new(HashMap::new(), false, 1);
+        let mut clock = DeviceClock::default();
+        assert_eq!(pit_fire_ticks(&memory, &mut clock, 100), [0u32; 0]);
+
+        memory.write_u32(PIT_START, 2);
+        assert_eq!(pit_fire_ticks(&memory, &mut clock, 4), [1, 3]);
+        memory.write_u32(PIT_START, 0);
+        assert_eq!(pit_fire_ticks(&memory, &mut clock, 100), [0u32; 0]);
     }
 
     // Narrow stores must merge into their word without disturbing neighbors.

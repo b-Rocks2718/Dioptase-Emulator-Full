@@ -21,7 +21,7 @@ use crate::isa::{
     OPC_SWAP_ABS, OPC_SWAP_IMM, OPC_ADPC, OPC_COND_MOVE, OPC_PRIVILEGED, OP_SUB, OP_SUBB,
     COND_MOVE_SET_BIT,
 };
-use crate::memory::{Memory, PHYSMEM_MAX, SdSlot};
+use crate::memory::{DeviceClock, Memory, PHYSMEM_MAX, SdSlot};
 
 mod alu;
 mod debugger;
@@ -231,6 +231,9 @@ pub struct Emulator {
     // Ticks since the run started (the --max-cycles budget and clock divider).
     count: u32,
     core_id: u32,
+    // The device countdowns this core advances when it ticks the devices
+    // (core 0 only; the other cores' copies are never used).
+    device_clock: DeviceClock,
     // Whether this core advances the audio device on emulated ticks (core 0
     // only, and not in wall-clock audio mode).
     ticks_audio: bool,
@@ -304,6 +307,7 @@ impl Emulator {
             halted: false,
             count: 0,
             core_id,
+            device_clock: DeviceClock::default(),
             ticks_audio: core_id == 0,
             audio_sink: None,
             pending_tlb_fault: None,
@@ -480,12 +484,12 @@ impl Emulator {
     fn tick_devices(&mut self) {
         self.interrupts
             .dispatch_device_interrupts(self.memory.check_interrupts());
-        if self.memory.tick_pit() {
+        if self.memory.tick_pit(&mut self.device_clock) {
             self.interrupts.broadcast_timer();
         }
         self.memory.tick_sd_dma();
         if self.ticks_audio
-            && let Some(sample) = self.memory.tick_audio()
+            && let Some(sample) = self.memory.tick_audio(&mut self.device_clock)
                 && let Some(sink) = &self.audio_sink {
                     sink.write_sample(sample);
                 }

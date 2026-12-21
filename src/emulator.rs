@@ -18,7 +18,8 @@ use crate::audio::AudioSink;
 use crate::isa::{
     OPC_ALU, OPC_ALU_IMM, OPC_LUI, OPC_MEM_WORD_ABS, OPC_MEM_BYTE_IMM, OPC_BRANCH_IMM,
     OPC_BRANCH_ABS_REG, OPC_BRANCH_REL_REG, OPC_TRAP, OPC_FETCH_ADD_ABS, OPC_FETCH_ADD_IMM,
-    OPC_SWAP_ABS, OPC_SWAP_IMM, OPC_ADPC, OPC_PRIVILEGED, OP_SUB, OP_SUBB,
+    OPC_SWAP_ABS, OPC_SWAP_IMM, OPC_ADPC, OPC_COND_MOVE, OPC_PRIVILEGED, OP_SUB, OP_SUBB,
+    COND_MOVE_SET_BIT,
 };
 use crate::memory::{Memory, PHYSMEM_MAX, SdSlot};
 
@@ -778,9 +779,28 @@ impl Emulator {
                 self.write_reg(field_a(instr), self.pc.wrapping_add(4).wrapping_add(imm));
                 self.advance();
             }
+            OPC_COND_MOVE => self.cond_move_instr(instr),
             OPC_PRIVILEGED => self.kernel_instr(instr),
             _ => self.raise_invalid_instruction(),
         }
+    }
+
+    // cmov<cc> rA, rB / set<cc> rA: the condition sits in the branch-condition
+    // field and is evaluated like a branch, except that code 0 ("always") is
+    // not a valid encoding. Neither form changes the flags.
+    fn cond_move_instr(&mut self, instr: u32) {
+        let cond = field_a(instr);
+        let met = match self.branch_condition(cond) {
+            Some(met) if cond != 0 => met,
+            _ => return self.raise_invalid_instruction(),
+        };
+        let r_a = (instr >> 5) & 0x1F;
+        if instr & COND_MOVE_SET_BIT != 0 {
+            self.write_reg(r_a, u32::from(met));
+        } else if met {
+            self.write_reg(r_a, self.get_reg(instr & 0x1F));
+        }
+        self.advance();
     }
 
     // ALU instruction; the second operand is rC or a decoded immediate.
@@ -1282,7 +1302,8 @@ mod tests {
     fn invalid_alu_op_preserves_flags() {
         let (mut cpu, _) = test_core(1);
         cpu.cregfile[CREG_FLG] = FLAG_CARRY | FLAG_ZERO;
-        cpu.execute(22 << 5); // register-form ALU op 22 is undefined
+        // Every register-form op is defined, so use immediate-form op 18.
+        cpu.execute((OPC_ALU_IMM << 27) | (18 << 12));
         assert_eq!(cpu.cregfile[CREG_EFG], FLAG_CARRY | FLAG_ZERO);
         assert_eq!(cpu.cregfile[CREG_PSR], 2);
     }

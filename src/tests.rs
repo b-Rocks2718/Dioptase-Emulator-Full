@@ -745,3 +745,28 @@ fn shift_large() {
 fn alu_imm_invalid() {
     run_test("tests/asm/alu_imm_invalid.s", 2);
 }
+
+// Multiply, divide, remainder, and bit counts, including the no-trap division
+// edge cases and their Overflow flag.
+#[test]
+fn mul_div() {
+    run_test("tests/asm/mul_div.s", 16);
+}
+
+// set<cc> for every condition code under five flag patterns.
+#[test]
+fn set_cc() {
+    run_test("tests/asm/set_cc.s", 5);
+}
+
+// cmov<cc> for every condition code under five flag patterns.
+#[test]
+fn cmov_cc() {
+    run_test("tests/asm/cmov_cc.s", 5);
+}
+
+// Undefined cmov/set condition codes fault; valid ones preserve the flags.
+#[test]
+fn cond_move_invalid() {
+    run_test("tests/asm/cond_move_invalid.s", 3);
+}

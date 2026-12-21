@@ -29,13 +29,14 @@ fn fmt_imm_signed(value: i32) -> String {
 }
 
 // Map the encoded ALU operation index to its mnemonic (docs/ISA.md ALU ops).
-// Immediate forms only exist for ops up to `OP_SUBB`.
+// Immediate forms only exist for ops up to `OP_SUBB` and for `OP_MUL`.
 fn alu_op_name(op: u32, imm_form: bool) -> Option<&'static str> {
-    const OPS: [&str; OP_TNCD as usize + 1] = [
+    const OPS: [&str; OP_POPC as usize + 1] = [
         "and", "nand", "or", "nor", "xor", "xnor", "not", "lsl", "lsr", "asr", "rotl", "rotr",
-        "lslc", "lsrc", "add", "addc", "sub", "subb", "sxtb", "sxtd", "tncb", "tncd",
+        "lslc", "lsrc", "add", "addc", "sub", "subb", "sxtb", "sxtd", "tncb", "tncd", "mul",
+        "mulh", "mulhu", "div", "divu", "mod", "modu", "clz", "ctz", "popc",
     ];
-    if imm_form && op > OP_SUBB {
+    if imm_form && op > OP_SUBB && op != OP_MUL {
         return None;
     }
     OPS.get(op as usize).copied()
@@ -43,7 +44,7 @@ fn alu_op_name(op: u32, imm_form: bool) -> Option<&'static str> {
 
 // Single-source ALU ops print as `op rA, rC`.
 fn is_unary_alu_op(op: u32) -> bool {
-    op == OP_NOT || (OP_SXTB..=OP_TNCD).contains(&op)
+    op == OP_NOT || (OP_SXTB..=OP_TNCD).contains(&op) || (OP_CLZ..=OP_POPC).contains(&op)
 }
 
 // Map the encoded relative-branch condition to its mnemonic.
@@ -215,7 +216,8 @@ fn disassemble_mem(opcode: u32, instr: u32) -> String {
 // Disassemble a PC-relative branch with an encoded displacement.
 fn disassemble_branch_imm(instr: u32) -> String {
     let op = (instr >> 22) & 0x1F;
-    let imm = sign_extend((instr & 0x3FFFFF) << 2, 22);
+    // The field counts instructions: sign-extend its 22 bits, then scale to bytes.
+    let imm = sign_extend(instr & 0x3FFFFF, 22).wrapping_mul(4);
     let Some(name) = branch_name(op) else {
         return format!("data {}", fmt_imm_hex(instr));
     };
@@ -291,6 +293,22 @@ fn disassemble_atomic(opcode: u32, instr: u32) -> String {
         reg_name(r_b),
         fmt_imm_signed(imm)
     )
+}
+
+// Disassemble `cmov<cc> rA, rB` or `set<cc> rA`. The condition suffix is the
+// branch mnemonic without its leading `b`; code 0 ("always") is not encodable.
+fn disassemble_cond_move(instr: u32) -> String {
+    let cond = (instr >> 22) & 0x1F;
+    let r_a = (instr >> 5) & 0x1F;
+    let suffix = match branch_name(cond) {
+        Some(name) if cond != 0 => &name[1..],
+        _ => return format!("data {}", fmt_imm_hex(instr)),
+    };
+    if instr & COND_MOVE_SET_BIT != 0 {
+        format!("set{} {}", suffix, reg_name(r_a))
+    } else {
+        format!("cmov{} {}, {}", suffix, reg_name(r_a), reg_name(instr & 0x1F))
+    }
 }
 
 // Disassemble an add-PC instruction and its signed displacement.
@@ -374,6 +392,7 @@ pub fn disassemble(instr: u32) -> String {
         OPC_BRANCH_REL_REG => disassemble_branch_rel(instr),
         OPC_TRAP => disassemble_trap(instr),
         OPC_ADPC => disassemble_adpc(instr),
+        OPC_COND_MOVE => disassemble_cond_move(instr),
         OPC_FETCH_ADD_ABS..=OPC_SWAP_IMM => disassemble_atomic(opcode, instr),
         OPC_PRIVILEGED => disassemble_kernel(instr),
         _ => format!("data {}", fmt_imm_hex(instr)),
@@ -383,7 +402,10 @@ pub fn disassemble(instr: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::disassemble;
-    use crate::isa::{OPC_PRIVILEGED, OP_SXTB, OP_TNCD};
+    use crate::isa::{
+        COND_MOVE_SET_BIT, OPC_ALU_IMM, OPC_COND_MOVE, OPC_PRIVILEGED, OP_CLZ, OP_DIVU, OP_MUL,
+        OP_SXTB, OP_TNCD,
+    };
 
     // Decode an indexed EOI without confusing it with the all-sources form.
     #[test]
@@ -412,6 +434,40 @@ mod tests {
         assert_eq!(disassemble((2 << 22) | 3 | (OP_SXTB << 5)), "sxtb r2, r3");
         assert_eq!(disassemble((2 << 22) | 3 | (OP_TNCD << 5)), "tncd r2, r3");
         assert_eq!(disassemble(0x08812000), "data 0x08812000");
+    }
+
+    // Name the multiply/divide/bit-count ops, including the one immediate form.
+    #[test]
+    fn disassembles_multiply_divide_and_bit_counts() {
+        assert_eq!(disassemble((1 << 22) | (2 << 17) | (OP_MUL << 5) | 3), "mul r1, r2, r3");
+        assert_eq!(disassemble((1 << 22) | (2 << 17) | (OP_DIVU << 5) | 3), "divu r1, r2, r3");
+        assert_eq!(disassemble((4 << 22) | (OP_CLZ << 5) | 5), "clz r4, r5");
+        let mul_imm = (OPC_ALU_IMM << 27) | (1 << 22) | (2 << 17) | (OP_MUL << 12) | 0xFFD;
+        assert_eq!(disassemble(mul_imm), "mul r1, r2, -3");
+        let div_imm = (OPC_ALU_IMM << 27) | (1 << 22) | (2 << 17) | (OP_DIVU << 12) | 3;
+        assert_eq!(disassemble(div_imm), format!("data 0x{:08X}", div_imm), "div has no immediate form");
+    }
+
+    // cmov/set reuse the branch condition names; code 0 has no mnemonic.
+    #[test]
+    fn disassembles_conditional_move_and_set() {
+        let cmovl = (OPC_COND_MOVE << 27) | (13 << 22) | (1 << 5) | 2;
+        assert_eq!(disassemble(cmovl), "cmovl r1, r2");
+        let setbe = (OPC_COND_MOVE << 27) | (18 << 22) | COND_MOVE_SET_BIT | (31 << 5);
+        assert_eq!(disassemble(setbe), "setbe r31");
+        let always = (OPC_COND_MOVE << 27) | (1 << 5) | 2;
+        assert_eq!(disassemble(always), format!("data 0x{:08X}", always));
+    }
+
+    // Branch displacements beyond 2 MiB must keep their magnitude and sign: the
+    // 22-bit field is sign-extended before it is scaled to bytes.
+    #[test]
+    fn disassembles_far_branch_displacements() {
+        let branch = 12u32 << 27;
+        assert_eq!(disassemble(branch | 0x10_0000), "br 4194304");
+        assert_eq!(disassemble(branch | 0x08_0000), "br 2097152");
+        assert_eq!(disassemble(branch | 0x3F_FFFF), "br -4");
+        assert_eq!(disassemble(branch | 0x20_0000), "br -8388608");
     }
 
     // Keep the reserved alternate RFE encoding visible as raw data.

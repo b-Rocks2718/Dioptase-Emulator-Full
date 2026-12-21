@@ -21,13 +21,15 @@ pub(crate) const OPC_FETCH_ADD_IMM: u32 = 18;
 pub(crate) const OPC_SWAP_ABS: u32 = 19;
 pub(crate) const OPC_SWAP_IMM: u32 = 21;
 pub(crate) const OPC_ADPC: u32 = 22;
+// cmov<cc> and set<cc>, distinguished by `COND_MOVE_SET_BIT`.
+pub(crate) const OPC_COND_MOVE: u32 = 23;
 // All privileged instructions share this opcode.
 pub(crate) const OPC_PRIVILEGED: u32 = 31;
 
 // ALU op numbers: the 5-bit op field (bits 9..5 of the register form, bits
 // 16..12 of the immediate form) as listed in docs/ISA.md "ALU instructions".
-// Both forms share the numbering; only ops up to `OP_SUBB` have an immediate
-// form.
+// Both forms share the numbering; only ops up to `OP_SUBB`, and `OP_MUL`,
+// have an immediate form.
 pub(crate) const OP_AND: u32 = 0;
 pub(crate) const OP_NAND: u32 = 1;
 pub(crate) const OP_OR: u32 = 2;
@@ -50,3 +52,17 @@ pub(crate) const OP_SXTB: u32 = 18;
 pub(crate) const OP_SXTD: u32 = 19;
 pub(crate) const OP_TNCB: u32 = 20;
 pub(crate) const OP_TNCD: u32 = 21;
+pub(crate) const OP_MUL: u32 = 22;
+pub(crate) const OP_MULH: u32 = 23;
+pub(crate) const OP_MULHU: u32 = 24;
+pub(crate) const OP_DIV: u32 = 25;
+pub(crate) const OP_DIVU: u32 = 26;
+pub(crate) const OP_MOD: u32 = 27;
+pub(crate) const OP_MODU: u32 = 28;
+pub(crate) const OP_CLZ: u32 = 29;
+pub(crate) const OP_CTZ: u32 = 30;
+pub(crate) const OP_POPC: u32 = 31;
+
+// Bit 10 of an `OPC_COND_MOVE` instruction: set selects `set<cc> rA`, clear
+// selects `cmov<cc> rA, rB` (docs/ISA.md "Conditional Move and Set").
+pub(crate) const COND_MOVE_SET_BIT: u32 = 1 << 10;

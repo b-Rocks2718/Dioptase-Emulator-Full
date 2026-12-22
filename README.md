@@ -30,8 +30,8 @@ Use `--sched` to change the scheduling of when cores run. Options are `free`, `r
 
 In unrestricted `free` runs, cores execute bursts of up to 512 instructions
 between interrupt polls. Privileged instructions, exceptions, and MMIO with
-side effects end a burst. Core 0 keeps the PIT countdown and services SD DMA
-and tick-driven audio at their original tick boundaries.
+side effects end a burst. Core 0 advances the device clocks and services SD DMA
+and tick-driven audio at their tick boundaries.
 Round-robin and random scheduling, a nonzero clock divider, cycle budgets,
 interrupt tracing, profiling, and the debugger use single-tick execution.
 
@@ -52,6 +52,12 @@ SD images are raw binary byte streams; byte 0 maps to SD block 0 byte 0
 Use `--headless` to run the VGA device without opening a window. Frames still
 advance at 60 Hz of wall-clock time, so the guest sees the same VGA status,
 frame counter, and vblank interrupts as with `--vga`.
+
+Unrestricted free runs with either display also drive the PIT from the host's
+monotonic clock. A reload of `n` gives a period of `n * 10 ns`. A write during
+a period supplies the reload for the next deadline, and zero stops the timer.
+When a check misses a full period, the PIT raises one interrupt and starts a
+new period from that check. Other runs count core-0 ticks for the PIT.
 
 - `--input-script <file>` injects keyboard and mouse events at fixed frame
   numbers, through the same paths the window uses. One event per line, `#`

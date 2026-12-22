@@ -204,12 +204,13 @@ fn run_core(
     max_cycles: u32,
     scheduler: Option<Arc<Scheduler>>,
     shared: Arc<RunShared>,
+    with_display: bool,
 ) -> CoreExit {
     let core = cpu.core_id as usize;
     cpu.count = 0;
     if max_cycles == 0 && scheduler.is_none() && cpu.profile.is_none()
         && cpu.watchpoints.is_empty() && !tracing() {
-        fast::run(&mut cpu, &shared.stop);
+        fast::run(&mut cpu, &shared.stop, with_display);
         if cpu.halted {
             shared.halted.store(true, Ordering::SeqCst);
             shared.stop.store(true, Ordering::SeqCst);
@@ -280,6 +281,7 @@ pub fn run_program(
 
     // The window must be created on the main thread before cores start.
     let headless = config.headless.as_ref().filter(|options| options.enabled);
+    let with_display = config.with_graphics || headless.is_some();
     let graphics = (config.with_graphics && headless.is_none())
         .then(|| Graphics::new(Arc::clone(&memory)));
     let (audio_mode, audio_output) = AudioPlayback::start(config.audio_mode, Arc::clone(&memory));
@@ -310,7 +312,7 @@ pub fn run_program(
         let scheduler = scheduler.clone();
         let max_cycles = config.max_cycles;
         handles.push(thread::spawn(move || {
-            run_core(cpu, max_cycles, scheduler, shared)
+            run_core(cpu, max_cycles, scheduler, shared, with_display)
         }));
     }
 

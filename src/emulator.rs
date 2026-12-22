@@ -516,12 +516,12 @@ impl Emulator {
     // Take the controller's pending bits into ISR after core 0 advances the
     // shared devices. PIT delivery is immediate. SD and audio edges raised
     // during device advancement are routed at the next tick.
-    fn collect_interrupts(&mut self) {
+    fn collect_interrupts(&mut self, tick_pit: impl FnOnce(&Memory, &mut DeviceClock) -> bool) {
         let core = self.core_id as usize;
         self.interrupts
             .dispatch_input(self.memory.has_pending_input(), self.memory.has_pending_mouse());
         if core == 0 {
-            self.tick_devices();
+            self.tick_devices(tick_pit);
         }
         let pending = self.interrupts.take_pending(core);
         if pending != 0 {
@@ -531,10 +531,10 @@ impl Emulator {
 
     // Advance the shared PIT, SD DMA engines, and audio device by one tick.
     // Only core 0 calls this.
-    fn tick_devices(&mut self) {
+    fn tick_devices(&mut self, tick_pit: impl FnOnce(&Memory, &mut DeviceClock) -> bool) {
         self.interrupts
             .dispatch_device_interrupts(self.memory.check_interrupts());
-        if self.memory.tick_pit(&mut self.device_clock) {
+        if tick_pit(&self.memory, &mut self.device_clock) {
             self.interrupts.broadcast_timer();
         }
         self.memory.tick_sd_dma();
@@ -579,7 +579,13 @@ impl Emulator {
 
     // Collect and deliver interrupts at the start of a tick.
     fn service_interrupts(&mut self) {
-        self.collect_interrupts();
+        self.service_interrupts_with(Memory::tick_pit);
+    }
+
+    // Use the selected PIT clock while preserving input routing, device
+    // ordering and interrupt priority at the boundary.
+    fn service_interrupts_with(&mut self, tick_pit: impl FnOnce(&Memory, &mut DeviceClock) -> bool) {
+        self.collect_interrupts(tick_pit);
         self.handle_interrupts();
     }
 
@@ -1205,7 +1211,7 @@ mod tests {
             "writing ISR to clear one interrupt must preserve a concurrently pending IPI",
         );
 
-        cpu.collect_interrupts();
+        cpu.collect_interrupts(Memory::tick_pit);
 
         assert_eq!(
             cpu.cregfile[CREG_ISR], IPI_INTERRUPT_BIT,
@@ -1220,9 +1226,9 @@ mod tests {
         let (mut cpu, interrupts) = test_core(1);
 
         interrupts.send_ipi(0);
-        cpu.collect_interrupts();
+        cpu.collect_interrupts(Memory::tick_pit);
         interrupts.send_ipi(0);
-        cpu.collect_interrupts();
+        cpu.collect_interrupts(Memory::tick_pit);
 
         assert_eq!(
             cpu.cregfile[CREG_ISR] & IPI_INTERRUPT_BIT,
@@ -1239,7 +1245,7 @@ mod tests {
         );
 
         interrupts.send_ipi(0);
-        cpu.collect_interrupts();
+        cpu.collect_interrupts(Memory::tick_pit);
 
         assert_eq!(
             cpu.cregfile[CREG_ISR] & IPI_INTERRUPT_BIT,

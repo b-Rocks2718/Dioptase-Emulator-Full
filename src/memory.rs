@@ -958,6 +958,11 @@ impl Memory {
         self.clk_divider.load(Ordering::SeqCst)
     }
 
+    // The programmed reload applies when the core-0 timer reaches its deadline.
+    pub(crate) fn pit_reload(&self) -> u32 {
+        self.pit_reload.load(Ordering::SeqCst)
+    }
+
     // Publish a device interrupt without discarding concurrently raised ones.
     pub fn raise_pending_interrupt(&self, interrupt_bit: u32) {
         self.pending_interrupt.fetch_or(interrupt_bit, Ordering::SeqCst);
@@ -1364,13 +1369,13 @@ impl Memory {
     // Maximum extra ticks after the serviced tick of a burst. Keep DMA beats
     // interleaved with instructions while either card is active, and stop
     // before an audio sample or PIT expiry. Caller holds the timing read guard.
-    pub(crate) fn quiet_device_ticks(&self, clock: &DeviceClock, ticks_audio: bool) -> u32 {
+    pub(crate) fn quiet_device_ticks(&self, clock: &DeviceClock, ticks_audio: bool, ticks_pit: bool) -> u32 {
         if self.pending_interrupt.load(Ordering::SeqCst) != 0
             || self.sd_active.iter().any(|active| active.load(Ordering::SeqCst))
         {
             return 0;
         }
-        let pit = if clock.pit_countdown == 0 && self.pit_reload.load(Ordering::SeqCst) == 0 {
+        let pit = if !ticks_pit || (clock.pit_countdown == 0 && self.pit_reload() == 0) {
             u32::MAX
         } else {
             clock.pit_countdown
@@ -1438,7 +1443,7 @@ impl Memory {
             clock.pit_countdown -= 1;
             return false;
         }
-        let reload = self.pit_reload.load(Ordering::SeqCst);
+        let reload = self.pit_reload();
         if reload == 0 {
             return false;
         }

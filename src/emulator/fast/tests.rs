@@ -475,6 +475,62 @@ fn tick_counted_pit_and_divider_match_reference() {
     );
 }
 
+// Inject the clock readings so the test covers nanosecond periods, mid-period
+// reloads and overruns without depending on the host scheduling a thread.
+#[test]
+fn realtime_pit_preserves_phase_and_drops_late_edges() {
+    let start = Instant::now();
+    let at = |ns| start + Duration::from_nanos(ns);
+    let mut pit = RealTimePit::default();
+
+    assert!(
+        pit.advance(5, at(0)),
+        "an idle PIT starts at the next check"
+    );
+    assert_eq!(pit.deadline, Some(at(50)), "five 100 MHz cycles take 50 ns");
+    assert!(
+        !pit.advance(9, at(20)),
+        "a new reload cannot move an active deadline"
+    );
+    assert!(pit.advance(9, at(55)), "the active period expires at 50 ns");
+    assert_eq!(
+        pit.deadline,
+        Some(at(140)),
+        "a short delay preserves phase and uses the new reload"
+    );
+    assert!(
+        pit.advance(9, at(500)),
+        "a delayed poll still emits one interrupt"
+    );
+    assert_eq!(
+        pit.deadline,
+        Some(at(590)),
+        "a missed period starts a new period from now"
+    );
+    assert!(
+        !pit.advance(9, at(500)),
+        "there is no backlog of interrupts"
+    );
+    assert!(
+        !pit.advance(0, at(540)),
+        "writing zero mid-period does not generate an edge"
+    );
+    assert!(
+        !pit.advance(0, at(590)),
+        "zero suppresses the next edge and stops the timer"
+    );
+    assert_eq!(pit.deadline, None);
+    assert!(
+        pit.advance(1, at(700)),
+        "a nonzero reload restarts the timer"
+    );
+    assert_eq!(
+        pit.deadline,
+        Some(at(710)),
+        "a period of one uses one clock cycle"
+    );
+}
+
 // Core 0 must leave room for every beat of an active DMA, even in a tight
 // ordinary instruction loop that would otherwise take a full burst.
 #[test]

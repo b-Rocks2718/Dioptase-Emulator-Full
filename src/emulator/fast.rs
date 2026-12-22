@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::isa::{PAGE_OFFSET, WORDS_PER_PAGE};
@@ -20,6 +21,51 @@ const BURST_TICKS: u32 = 512;
 // Separate direct-mapped caches avoid conflicts between load and store streams.
 const DATA_CACHE_PAGES: usize = 8;
 const PC_PAGE_TAG: u32 = !PAGE_OFFSET | (INSTRUCTION_BYTES - 1);
+
+// The PIT is driven by a 100 MHz clock (docs/mem_map.md).
+const PIT_NANOS_PER_CYCLE: u64 = 10;
+// Short bursts from MMIO, DMA or traps still amortize the host clock read.
+const PIT_POLL_TICKS: u32 = 128;
+
+// Core 0's PIT clock in interactive free runs. The programmed reload is
+// sampled at expiry so it cannot move a deadline already in progress.
+#[derive(Default)]
+struct RealTimePit {
+    deadline: Option<Instant>,
+    last_check: Option<u32>,
+}
+
+impl RealTimePit {
+    // Test the monotonic deadline at a burst boundary, throttling clock reads
+    // when the guest keeps ending bursts early.
+    fn poll(&mut self, memory: &Memory, ticks: u32) -> bool {
+        if self
+            .last_check
+            .is_some_and(|last| ticks.wrapping_sub(last) < PIT_POLL_TICKS)
+        {
+            return false;
+        }
+        self.last_check = Some(ticks);
+        let reload = memory.pit_reload();
+        (reload != 0 || self.deadline.is_some()) && self.advance(reload, Instant::now())
+    }
+
+    // Emit at most one edge. A late check keeps the timer's phase as long as
+    // the following deadline is still in the future.
+    fn advance(&mut self, reload: u32, now: Instant) -> bool {
+        if self.deadline.is_some_and(|deadline| now < deadline) {
+            return false;
+        }
+        if reload == 0 {
+            self.deadline = None;
+            return false;
+        }
+        let period = Duration::from_nanos(u64::from(reload) * PIT_NANOS_PER_CYCLE);
+        let next = self.deadline.unwrap_or(now) + period;
+        self.deadline = Some(if next <= now { now + period } else { next });
+        true
+    }
+}
 
 // A virtual page with one checked access permission and fixed physical backing.
 #[derive(Clone, Copy)]
@@ -43,6 +89,7 @@ struct FastCore<'memory> {
     code: Option<Page<'memory>>,
     reads: [Option<Page<'memory>>; DATA_CACHE_PAGES],
     writes: [Option<Page<'memory>>; DATA_CACHE_PAGES],
+    pit: Option<RealTimePit>,
 }
 
 impl<'memory> FastCore<'memory> {
@@ -53,6 +100,7 @@ impl<'memory> FastCore<'memory> {
             code: None,
             reads: [None; DATA_CACHE_PAGES],
             writes: [None; DATA_CACHE_PAGES],
+            pit: None,
         }
     }
 
@@ -203,18 +251,29 @@ impl<'memory> FastCore<'memory> {
     // Advance by one serviced tick and as many following quiet ticks as the
     // instruction stream, device clocks and burst limit allow.
     fn burst(&mut self, cpu: &mut Emulator) {
-        if self.memory.clock_divider() != 0 {
+        let divided = self.memory.clock_divider() != 0;
+        if divided && self.pit.is_none() {
             self.clear();
             cpu.tick();
             return;
         }
         let was_kernel = cpu.get_kmode();
-        cpu.service_interrupts();
+        if let Some(pit) = &mut self.pit {
+            let ticks = cpu.count;
+            cpu.service_interrupts_with(|memory, _| pit.poll(memory, ticks));
+        } else {
+            cpu.service_interrupts();
+        }
         if was_kernel != cpu.get_kmode() {
             self.clear();
         }
         if cpu.asleep {
             cpu.count = cpu.count.wrapping_add(1);
+            return;
+        }
+        if divided {
+            self.clear();
+            cpu.finish_tick();
             return;
         }
 
@@ -225,9 +284,11 @@ impl<'memory> FastCore<'memory> {
         } else {
             let mut limit = BURST_TICKS;
             if cpu.core_id == 0 {
-                let quiet = self
-                    .memory
-                    .quiet_device_ticks(&cpu.device_clock, cpu.ticks_audio);
+                let quiet = self.memory.quiet_device_ticks(
+                    &cpu.device_clock,
+                    cpu.ticks_audio,
+                    self.pit.is_none(),
+                );
                 limit = limit.min(quiet.saturating_add(1));
             }
             let base = cpu.pc & !PAGE_OFFSET;
@@ -257,9 +318,12 @@ impl<'memory> FastCore<'memory> {
 }
 
 // Run an unrestricted core until the guest halts or another thread stops it.
-pub(super) fn run(cpu: &mut Emulator, stop: &AtomicBool) {
+pub(super) fn run(cpu: &mut Emulator, stop: &AtomicBool, with_display: bool) {
     let memory = Arc::clone(&cpu.memory);
     let mut fast = FastCore::new(&memory);
+    if with_display && cpu.core_id == 0 {
+        fast.pit = Some(RealTimePit::default());
+    }
     while !cpu.halted && !stop.load(SeqCst) {
         fast.burst(cpu);
     }

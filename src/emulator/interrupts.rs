@@ -158,10 +158,6 @@ impl InterruptController {
     // while its queue is non-empty and no core already owns an
     // unacknowledged interrupt for that line.
     pub(super) fn dispatch_input(&self, keyboard_queued: bool, mouse_queued: bool) {
-        // Every core calls this every tick; skip the lock in the common case.
-        if !keyboard_queued && !mouse_queued {
-            return;
-        }
         let queued = [keyboard_queued, mouse_queued];
         let mut routes = self.routes.lock().unwrap();
         for source in [KEYBOARD_INPUT, MOUSE_INPUT] {

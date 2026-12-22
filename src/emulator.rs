@@ -522,8 +522,11 @@ impl Emulator {
     // during device advancement are routed at the next tick.
     fn collect_interrupts(&mut self, tick_pit: impl FnOnce(&Memory, &mut DeviceClock) -> bool) {
         let core = self.core_id as usize;
-        self.interrupts
-            .dispatch_input(self.memory.has_pending_input(), self.memory.has_pending_mouse());
+        let keyboard = self.memory.has_pending_input();
+        let mouse = self.memory.has_pending_mouse();
+        if keyboard || mouse {
+            self.interrupts.dispatch_input(keyboard, mouse);
+        }
         if core == 0 {
             self.tick_devices(tick_pit);
         }
@@ -797,7 +800,7 @@ impl Emulator {
         // Sleep state after interrupt delivery decides whether this tick issues.
         let asleep = self.asleep;
         let divider = self.memory.clock_divider().wrapping_add(1).max(1);
-        if !asleep && self.count.is_multiple_of(divider) {
+        if !asleep && (divider == 1 || self.count.is_multiple_of(divider)) {
             self.execute_next();
         }
         self.count = self.count.wrapping_add(1);

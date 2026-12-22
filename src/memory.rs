@@ -1016,27 +1016,26 @@ impl Memory {
 
     // Read an aligned little-endian halfword (the address is aligned down).
     pub fn read_u16(&self, addr: u32) -> u16 {
+        let addr = addr & !1;
+        if let Some(word) = self.storage_word(addr) {
+            Self::warn_null_read(addr);
+            return (word.load(Ordering::SeqCst) >> (8 * (addr % 4))) as u16;
+        }
         let mut bytes = [0; 2];
-        self.read_aligned(addr & !1, &mut bytes);
+        self.mmio_transaction(|m| m.read_mmio_bytes(addr, &mut bytes));
         u16::from_le_bytes(bytes)
     }
 
     // Read an aligned little-endian word (the address is aligned down).
     pub fn read_u32(&self, addr: u32) -> u32 {
+        let addr = addr & !3;
+        if let Some(word) = self.storage_word(addr) {
+            Self::warn_null_read(addr);
+            return word.load(Ordering::SeqCst);
+        }
         let mut bytes = [0; 4];
-        self.read_aligned(addr & !3, &mut bytes);
+        self.mmio_transaction(|m| m.read_mmio_bytes(addr, &mut bytes));
         u32::from_le_bytes(bytes)
-    }
-
-    // Read an aligned 2- or 4-byte value, which is either inside one word of
-    // storage or all device registers.
-    fn read_aligned(&self, addr: u32, out: &mut [u8]) {
-        let Some(word) = self.storage_word(addr) else {
-            self.mmio_transaction(|m| m.read_mmio_bytes(addr, out));
-            return;
-        };
-        Self::warn_null_read(addr);
-        word_bytes(word.load(Ordering::SeqCst), addr % 4, out);
     }
 
     // Write one byte to RAM or MMIO.
@@ -1402,8 +1401,12 @@ impl Memory {
 
     // Advance both SD engines by one device tick.
     pub fn tick_sd_dma(&self) {
-        self.tick_sd_card(0, SD_INTERRUPT_BIT);
-        self.tick_sd_card(1, SD2_INTERRUPT_BIT);
+        if self.sd_active[0].load(Ordering::SeqCst) {
+            self.tick_sd_card(0, SD_INTERRUPT_BIT);
+        }
+        if self.sd_active[1].load(Ordering::SeqCst) {
+            self.tick_sd_card(1, SD2_INTERRUPT_BIT);
+        }
     }
 
     // Maximum extra ticks after the serviced tick of a burst. Keep DMA beats
@@ -1431,14 +1434,9 @@ impl Memory {
         self.sd_needs_ticks() || (ticks_audio && self.audio_enabled.load(Ordering::SeqCst))
     }
 
-    // Advance one SD engine, moving at most one DMA word between the card and
-    // guest memory. The card lock is not held across the guest-memory access.
-    // An idle card is left alone without taking its lock: a tick changes
-    // nothing about it (SdCard::tick), and this runs on every tick of core 0.
+    // Advance an active SD engine, transferring at most one DMA word. The
+    // card lock is released across guest-memory access, which can reach MMIO.
     fn tick_sd_card(&self, index: usize, interrupt_bit: u32) {
-        if !self.sd_active[index].load(Ordering::SeqCst) {
-            return;
-        }
         let action = self.sd_card_mut(index).tick();
         let SdTick::Transfer {
             mem_addr,

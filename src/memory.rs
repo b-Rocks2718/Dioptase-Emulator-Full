@@ -38,7 +38,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
-use crate::emulator::WakeCores;
+use crate::emulator::{MAX_CORES, WakeCores};
 use crate::isa::{PAGE_OFFSET, WORDS_PER_PAGE};
 use crate::mouse::MouseQueue;
 
@@ -779,14 +779,24 @@ impl Drop for SdCardGuard<'_> {
     }
 }
 
+// One core's side of `Memory::timing_writes`. Every burst takes and releases
+// it, so it has host cache lines to itself: cores that shared one would spend
+// most of a short burst waiting for each other's (128 bytes, because adjacent
+// 64-byte lines are fetched in pairs).
+#[repr(align(128))]
+#[derive(Default)]
+struct TimingGuard(RwLock<()>);
+
 // Guest RAM, MMIO devices, and their architecturally visible state.
 pub struct Memory {
     ram: Box<[AtomicU32]>,
     mmio_lock: Mutex<()>,
-    // A burst holds a read guard while it assumes stable timing registers.
-    // Timing writes hold the write guard before publishing any new values.
-    // Bursts never access MMIO while holding this guard.
-    timing_writes: RwLock<()>,
+    // A burst holds its own core's read guard while it assumes stable timing
+    // registers. Timing writes hold the write guards of all cores before
+    // publishing any new values; `mmio_lock` keeps them from taking those at
+    // the same time as another write. Bursts never access MMIO while holding
+    // a guard.
+    timing_writes: [TimingGuard; MAX_CORES],
     wakes: Option<Arc<WakeCores>>,
     vga: VgaState,
     // Host key events waiting for the guest; `input_pending` mirrors
@@ -830,7 +840,7 @@ impl Memory {
         Memory {
             ram: words,
             mmio_lock: Mutex::new(()),
-            timing_writes: RwLock::new(()),
+            timing_writes: Default::default(),
             wakes: None,
             vga: VgaState::new(),
             input: Mutex::new(VecDeque::new()),
@@ -890,8 +900,8 @@ impl Memory {
 
     // Prevent another core from publishing a divider, PIT reload, or SD
     // command until these instructions and their elapsed ticks are accounted for.
-    pub(crate) fn hold_timing_writes(&self) -> RwLockReadGuard<'_, ()> {
-        self.timing_writes.read().unwrap()
+    pub(crate) fn hold_timing_writes(&self, core: u32) -> RwLockReadGuard<'_, ()> {
+        self.timing_writes[core as usize].0.read().unwrap()
     }
 
     // Share wake slots before handing memory to the cores and display.
@@ -1181,13 +1191,14 @@ impl Memory {
     // inside one lock-free register are applied with a single store.
     fn write_mmio_bytes(&self, addr: u32, data: &[u8]) {
         // These are naturally aligned register words. A store starting in one
-        // cannot cross into another. Only this slow path takes the write guard.
+        // cannot cross into another. Only this slow path takes write guards.
         let changes_timing = matches!(
             addr,
             PIT_START..PIT_END | CLK_REG_START..CLK_REG_END
                 | SD_CTRL_START..SD_CTRL_END | SD2_CTRL_START..SD2_CTRL_END
         );
-        let _timing = changes_timing.then(|| self.timing_writes.write().unwrap());
+        let _timing = changes_timing
+            .then(|| self.timing_writes.each_ref().map(|guard| guard.0.write().unwrap()));
         if let Some((reg, base)) = self.lockfree_register(addr)
             && addr + data.len() as u32 <= base + 4 {
                 let mut value = reg.load(Ordering::SeqCst);

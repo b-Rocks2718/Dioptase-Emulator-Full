@@ -446,6 +446,31 @@ fn self_modified_code_is_fetched_again() {
     pair.memory(CODE, 12);
 }
 
+// The write must wait whichever core is in a burst, not only the writer's own.
+#[test]
+fn timing_write_waits_for_every_core() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    for core in 0..crate::emulator::MAX_CORES as u32 {
+        let burst = memory.hold_timing_writes(core);
+        let (done, written) = mpsc::channel();
+        let writer = {
+            let memory = Arc::clone(&memory);
+            thread::spawn(move || {
+                memory.write_u32(PIT_START, core + 1);
+                done.send(()).unwrap();
+            })
+        };
+        assert!(
+            written.recv_timeout(Duration::from_millis(20)).is_err(),
+            "a reload was written during a burst of core {core}"
+        );
+        assert_eq!(memory.pit_reload(), core, "the old reload is still in force");
+        drop(burst);
+        writer.join().unwrap();
+        assert_eq!(memory.pit_reload(), core + 1);
+    }
+}
+
 // Timer delivery and divider changes stay on the same tick as in the reference.
 #[test]
 fn tick_counted_pit_and_divider_match_reference() {

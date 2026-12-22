@@ -41,7 +41,7 @@ use program::{
 };
 use tlb::{Access, TLB_FAULT_ABSENT, Tlb, TlbAccess};
 
-pub use run::{RunConfig, RunResult, ScheduleMode, run_program};
+pub use run::{MAX_CORES, RunConfig, RunResult, ScheduleMode, run_program};
 pub(crate) use wake::WakeCores;
 
 // Reset vector for kernel entry (docs/mem_map.md).

@@ -316,7 +316,7 @@ impl<'memory> FastCore<'memory> {
             }
         }
 
-        let timing = self.memory.hold_timing_writes();
+        let timing = self.memory.hold_timing_writes(cpu.core_id);
         let issued = if self.memory.clock_divider() != 0 {
             // Another core published a divider while we serviced the tick.
             0

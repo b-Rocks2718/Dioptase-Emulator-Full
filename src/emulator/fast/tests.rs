@@ -5,8 +5,11 @@
  */
 
 use super::*;
+use crate::emulator::interrupts::TIMER_INTERRUPT_BIT;
 use crate::isa::{OP_ADD, OP_DIV, OP_MODU, OP_MUL, OP_SUBB, PAGE_BYTES};
 use crate::memory::{PIT_START, SD_INTERRUPT_BIT};
+use std::sync::mpsc;
+use std::thread;
 
 const CODE: u32 = 0x1000;
 const HANDLER: u32 = 0x1800;
@@ -17,6 +20,7 @@ const VIRTUAL_DATA: u32 = 0x8000_4000;
 const USER_RWX: u32 = 0b0_1111;
 const PRIV: u32 = OPC_PRIVILEGED << 27;
 const HALT: u32 = PRIV | (2 << 12) | (2 << 10);
+const SLEEP: u32 = PRIV | (2 << 12) | (1 << 10);
 const RFE: u32 = PRIV | (3 << 12);
 const TLB_WRITE: u32 = PRIV | (1 << 10) | (1 << 22) | (2 << 17);
 const TLB_INVALIDATE: u32 = PRIV | (2 << 10) | (2 << 17);
@@ -529,6 +533,81 @@ fn realtime_pit_preserves_phase_and_drops_late_edges() {
         Some(at(710)),
         "a period of one uses one clock cycle"
     );
+}
+
+// Start a guest in mode sleep before publishing its first wake event. The
+// caller and the sleeping core deliberately race through the park boundary.
+fn check_sleep_wake(
+    interrupt: u32,
+    sleeps: u32,
+    publish: impl FnOnce(&Memory, &InterruptController),
+) {
+    let wakes = Arc::new(WakeCores::new(1));
+    let mut memory = Memory::new(HashMap::new(), false, 3);
+    memory.set_wakes(Some(Arc::clone(&wakes)));
+    let memory = Arc::new(memory);
+    let interrupts = InterruptController::with_wakes(1, false, Some(Arc::clone(&wakes)));
+    let mut cpu = Emulator::from_shared(Arc::clone(&memory), Arc::clone(&interrupts), 0);
+    let line = interrupt.trailing_zeros();
+    let vector = VEC_INTERRUPT_BASE + line;
+    memory.write_u32(vector * 4, HANDLER);
+    memory.write_u32(HANDLER, PRIV | (5 << 12) | line);
+    memory.write_u32(HANDLER + 4, RFE);
+    for i in 0..sleeps {
+        memory.write_u32(CODE + i * 4, SLEEP);
+    }
+    memory.write_u32(CODE + sleeps * 4, HALT);
+    cpu.pc = CODE;
+    cpu.cregfile[CREG_IMR] = IMR_GLOBAL_ENABLE | interrupt;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ready, started) = mpsc::channel();
+    let (done, stopped) = mpsc::channel();
+    let (worker_memory, worker_wakes, worker_stop) =
+        (Arc::clone(&memory), Arc::clone(&wakes), Arc::clone(&stop));
+    let worker = thread::spawn(move || {
+        FastCore::new(&worker_memory).burst(&mut cpu);
+        assert!(
+            cpu.asleep,
+            "the guest must enter mode sleep before the wakeup"
+        );
+        ready.send(()).unwrap();
+        run(&mut cpu, &worker_stop, Some(&worker_wakes));
+        done.send((cpu.halted, cpu.handler_entries)).unwrap();
+    });
+    let timeout = Duration::from_secs(5);
+    let entered = started.recv_timeout(timeout);
+    if entered.is_ok() {
+        publish(&memory, &interrupts);
+    }
+    let result = stopped.recv_timeout(timeout);
+    stop.store(true, SeqCst);
+    wakes.notify_all();
+    worker.join().unwrap();
+    entered.expect("the core must enter guest sleep");
+    let (halted, entries) = result.expect("the core must wake and halt");
+    assert!(halted, "a missed wake would keep the guest asleep");
+    for i in 1..=sleeps {
+        assert!(
+            entries.contains(&(vector, CODE + i * 4)),
+            "interrupt must resume after sleep {i}"
+        );
+    }
+}
+
+// Interrupt publication wakes the target even if it is about to park.
+#[test]
+fn sleeping_core_wakes_for_ipi() {
+    check_sleep_wake(IPI_INTERRUPT_BIT, 1, |_, controller| controller.send_ipi(0));
+}
+
+// Programming a stopped PIT wakes core 0 for the first edge. The second
+// sleep wakes on the next PIT deadline without another device write.
+#[test]
+fn sleeping_core_wakes_for_pit_deadline() {
+    check_sleep_wake(TIMER_INTERRUPT_BIT, 2, |memory, _| {
+        memory.write_u32(PIT_START, 300_000)
+    });
 }
 
 // Core 0 must leave room for every beat of an active DMA, even in a tight

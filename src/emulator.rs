@@ -31,6 +31,7 @@ pub mod profiler;
 mod program;
 mod run;
 mod tlb;
+mod wake;
 
 use interrupts::{IPI_INTERRUPT_BIT, InterruptController, format_interrupts};
 use profiler::CoreProfile;
@@ -41,6 +42,7 @@ use program::{
 use tlb::{Access, TLB_FAULT_ABSENT, Tlb, TlbAccess};
 
 pub use run::{RunConfig, RunResult, ScheduleMode, run_program};
+pub(crate) use wake::WakeCores;
 
 // Reset vector for kernel entry (docs/mem_map.md).
 const RESET_PC: u32 = 0x0000_0400;
@@ -287,8 +289,10 @@ fn build_memory(
     sd_dma_ticks_per_word: u32,
     sd0_image: Option<&[u8]>,
     sd1_image: Option<&[u8]>,
+    wakes: Option<Arc<WakeCores>>,
 ) -> Arc<Memory> {
-    let memory = Memory::new(bytes, use_uart_rx, sd_dma_ticks_per_word);
+    let mut memory = Memory::new(bytes, use_uart_rx, sd_dma_ticks_per_word);
+    memory.set_wakes(wakes);
     for (slot, image) in [
         (SdSlot::Sd0, sd0_image),
         (SdSlot::Sd1, sd1_image),
@@ -310,7 +314,7 @@ impl Emulator {
         sd0_image: Option<&[u8]>,
         sd1_image: Option<&[u8]>,
     ) -> Emulator {
-        let memory = build_memory(bytes, use_uart_rx, sd_dma_ticks_per_word, sd0_image, sd1_image);
+        let memory = build_memory(bytes, use_uart_rx, sd_dma_ticks_per_word, sd0_image, sd1_image, None);
         Emulator::from_shared(memory, InterruptController::new(1, use_uart_rx), 0)
     }
 

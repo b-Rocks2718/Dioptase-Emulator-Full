@@ -58,6 +58,10 @@ monotonic clock. A reload of `n` gives a period of `n * 10 ns`. A write during
 a period supplies the reload for the next deadline, and zero stops the timer.
 When a check misses a full period, the PIT raises one interrupt and starts a
 new period from that check. Other runs count core-0 ticks for the PIT.
+In these interactive runs, a core in `mode sleep` can block on the host
+until an interrupt or shutdown wakes it. Core 0 also wakes for the PIT
+deadline and device events, and keeps ticking while SD DMA or tick-driven
+audio needs service.
 
 - `--input-script <file>` injects keyboard and mouse events at fixed frame
   numbers, through the same paths the window uses. One event per line, `#`

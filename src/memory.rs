@@ -36,8 +36,9 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
-use std::sync::{Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
+use crate::emulator::WakeCores;
 use crate::isa::{PAGE_OFFSET, WORDS_PER_PAGE};
 use crate::mouse::MouseQueue;
 
@@ -152,6 +153,7 @@ const SD_INIT_TICKS: u32 = 32;
 
 // ---- Audio device -------------------------------------------------------------
 const AUDIO_OFFSET_CTRL: u32 = 0x0;
+const AUDIO_CTRL_END: u32 = AUDIO_REGS_START + AUDIO_OFFSET_CTRL + 4;
 const AUDIO_OFFSET_STATUS: u32 = 0x4;
 const AUDIO_OFFSET_WRITE_IDX: u32 = 0x8;
 const AUDIO_OFFSET_READ_IDX: u32 = 0xC;
@@ -785,6 +787,7 @@ pub struct Memory {
     // Timing writes hold the write guard before publishing any new values.
     // Bursts never access MMIO while holding this guard.
     timing_writes: RwLock<()>,
+    wakes: Option<Arc<WakeCores>>,
     vga: VgaState,
     // Host key events waiting for the guest; `input_pending` mirrors
     // "non-empty" so every core can poll it each tick without locking.
@@ -805,6 +808,9 @@ pub struct Memory {
     // tick, which made core 0 run at a third of the other cores' speed.)
     sd_active: [AtomicBool; 2],
     audio: Mutex<AudioDevice>,
+    // Mirrors AUDIO_CTRL.ENABLE while holding the audio lock, so an idle
+    // core 0 can decide whether tick-driven audio still needs device ticks.
+    audio_enabled: AtomicBool,
     // Device interrupt bits raised since core 0 last collected them.
     pending_interrupt: AtomicU32,
     use_uart_rx: bool,
@@ -825,6 +831,7 @@ impl Memory {
             ram: words,
             mmio_lock: Mutex::new(()),
             timing_writes: RwLock::new(()),
+            wakes: None,
             vga: VgaState::new(),
             input: Mutex::new(VecDeque::new()),
             input_pending: AtomicBool::new(false),
@@ -838,6 +845,7 @@ impl Memory {
             ],
             sd_active: [AtomicBool::new(false), AtomicBool::new(false)],
             audio: Mutex::new(AudioDevice::new()),
+            audio_enabled: AtomicBool::new(false),
             pending_interrupt: AtomicU32::new(0),
             use_uart_rx,
         }
@@ -886,6 +894,19 @@ impl Memory {
         self.timing_writes.read().unwrap()
     }
 
+    // Share wake slots before handing memory to the cores and display.
+    pub(crate) fn set_wakes(&mut self, wakes: Option<Arc<WakeCores>>) {
+        self.wakes = wakes;
+    }
+
+    // Input, new DMA work, and device edges all need core 0 to poll devices.
+    // Callers publish the relevant state before sending this notification.
+    fn wake_device_core(&self) {
+        if let Some(wakes) = &self.wakes {
+            wakes.notify(0);
+        }
+    }
+
     // Warn when guest code reads the null physical address.
     fn warn_null_read(addr: u32) {
         if addr == 0 {
@@ -916,6 +937,8 @@ impl Memory {
         let mut queue = self.input.lock().unwrap();
         queue.push_back(event);
         self.input_pending.store(true, Ordering::SeqCst);
+        drop(queue);
+        self.wake_device_core();
     }
 
     // Pop the next queued input event (0 if none).
@@ -938,6 +961,8 @@ impl Memory {
         let mut queue = self.mouse.lock().unwrap();
         queue.push(buttons, dx, dy, wheel);
         self.mouse_pending.store(!queue.is_empty(), Ordering::SeqCst);
+        drop(queue);
+        self.wake_device_core();
     }
 
     // Pop the oldest mouse event word (0 if none).
@@ -966,6 +991,7 @@ impl Memory {
     // Publish a device interrupt without discarding concurrently raised ones.
     pub fn raise_pending_interrupt(&self, interrupt_bit: u32) {
         self.pending_interrupt.fetch_or(interrupt_bit, Ordering::SeqCst);
+        self.wake_device_core();
     }
 
     // Take (and clear) the device interrupts raised since the last call.
@@ -1157,12 +1183,12 @@ impl Memory {
     fn write_mmio_bytes(&self, addr: u32, data: &[u8]) {
         // These are naturally aligned register words. A store starting in one
         // cannot cross into another. Only this slow path takes the write guard.
-        let _timing = matches!(
+        let changes_timing = matches!(
             addr,
             PIT_START..PIT_END | CLK_REG_START..CLK_REG_END
                 | SD_CTRL_START..SD_CTRL_END | SD2_CTRL_START..SD2_CTRL_END
-        )
-        .then(|| self.timing_writes.write().unwrap());
+        );
+        let _timing = changes_timing.then(|| self.timing_writes.write().unwrap());
         if let Some((reg, base)) = self.lockfree_register(addr)
             && addr + data.len() as u32 <= base + 4 {
                 let mut value = reg.load(Ordering::SeqCst);
@@ -1170,10 +1196,20 @@ impl Memory {
                     value = with_byte(value, addr - base + i as u32, *byte);
                 }
                 reg.store(value, Ordering::SeqCst);
+                if base == CLK_REG_START {
+                    if let Some(wakes) = &self.wakes {
+                        wakes.notify_all();
+                    }
+                } else {
+                    self.wake_device_core();
+                }
                 return;
             }
         for (i, byte) in data.iter().enumerate() {
             self.write_mmio_byte(addr + i as u32, *byte);
+        }
+        if changes_timing || (AUDIO_REGS_START..AUDIO_CTRL_END).contains(&addr) {
+            self.wake_device_core();
         }
     }
 
@@ -1263,7 +1299,11 @@ impl Memory {
                 self.audio.lock().unwrap().ring[(addr - AUDIO_RING_BUFFER_START) as usize] = data
             }
             AUDIO_REGS_START..AUDIO_REGS_END => {
-                self.audio.lock().unwrap().write_reg_byte(addr - AUDIO_REGS_START, data)
+                let mut audio = self.audio.lock().unwrap();
+                audio.write_reg_byte(addr - AUDIO_REGS_START, data);
+                if addr == AUDIO_REGS_START + AUDIO_OFFSET_CTRL {
+                    self.audio_enabled.store(audio.enabled(), Ordering::SeqCst);
+                }
             }
             SPRITE_REGISTERS_START..SPRITE_REGISTERS_END => {
                 let offset = addr - SPRITE_REGISTERS_START;
@@ -1370,9 +1410,7 @@ impl Memory {
     // interleaved with instructions while either card is active, and stop
     // before an audio sample or PIT expiry. Caller holds the timing read guard.
     pub(crate) fn quiet_device_ticks(&self, clock: &DeviceClock, ticks_audio: bool, ticks_pit: bool) -> u32 {
-        if self.pending_interrupt.load(Ordering::SeqCst) != 0
-            || self.sd_active.iter().any(|active| active.load(Ordering::SeqCst))
-        {
+        if self.pending_interrupt.load(Ordering::SeqCst) != 0 || self.sd_needs_ticks() {
             return 0;
         }
         let pit = if !ticks_pit || (clock.pit_countdown == 0 && self.pit_reload() == 0) {
@@ -1381,6 +1419,16 @@ impl Memory {
             clock.pit_countdown
         };
         if ticks_audio { pit.min(clock.audio_sample_countdown) } else { pit }
+    }
+
+    // Whether either DMA engine has active work whose rate is counted in ticks.
+    fn sd_needs_ticks(&self) -> bool {
+        self.sd_active.iter().any(|active| active.load(Ordering::SeqCst))
+    }
+
+    // Core 0 keeps ticking while active DMA or emulated PCM needs service.
+    pub(crate) fn devices_need_ticks(&self, ticks_audio: bool) -> bool {
+        self.sd_needs_ticks() || (ticks_audio && self.audio_enabled.load(Ordering::SeqCst))
     }
 
     // Advance one SD engine, moving at most one DMA word between the card and

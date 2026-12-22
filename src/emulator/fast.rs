@@ -318,14 +318,29 @@ impl<'memory> FastCore<'memory> {
 }
 
 // Run an unrestricted core until the guest halts or another thread stops it.
-pub(super) fn run(cpu: &mut Emulator, stop: &AtomicBool, with_display: bool) {
+// With a display, sleeping cores can park because wake publishers are wired up.
+pub(super) fn run(cpu: &mut Emulator, stop: &AtomicBool, wakes: Option<&WakeCores>) {
     let memory = Arc::clone(&cpu.memory);
     let mut fast = FastCore::new(&memory);
-    if with_display && cpu.core_id == 0 {
+    if wakes.is_some() && cpu.core_id == 0 {
         fast.pit = Some(RealTimePit::default());
     }
     while !cpu.halted && !stop.load(SeqCst) {
         fast.burst(cpu);
+        if let Some(wakes) = wakes
+            && cpu.asleep
+            && memory.clock_divider() == 0
+            && (cpu.core_id != 0 || !memory.devices_need_ticks(cpu.ticks_audio))
+        {
+            // The wake mutex is independent of device locks. A notification
+            // from the moment before wait remains latched until we repoll.
+            let deadline = fast.pit.as_ref().and_then(|pit| pit.deadline);
+            wakes.wait(cpu.core_id as usize, deadline);
+            if let Some(pit) = &mut fast.pit {
+                // Host time may have advanced while the tick count stood still.
+                pit.last_check = None;
+            }
+        }
     }
 }
 

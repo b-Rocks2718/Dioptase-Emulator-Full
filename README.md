@@ -28,6 +28,13 @@ Use the `--debug` flag to start an interactive debugger (label breakpoints requi
 
 Use `--sched` to change the scheduling of when cores run. Options are `free`, `rr` (round robin), and `random`.
 
+In unrestricted `free` runs, cores execute bursts of up to 512 instructions
+between interrupt polls. Privileged instructions, exceptions, and MMIO with
+side effects end a burst. Core 0 keeps the PIT countdown and services SD DMA
+and tick-driven audio at their original tick boundaries.
+Round-robin and random scheduling, a nonzero clock divider, cycle budgets,
+interrupt tracing, profiling, and the debugger use single-tick execution.
+
 Use `--cores N` (1 to 4) to run N cores. If any core executes `mode halt`, every core stops and the emulator prints core 0's `r1`.
 
 Use `--max-cycles N` to stop after N ticks per core. A run stopped this way prints no result and exits with `did not terminate`, for any core count.

@@ -36,8 +36,9 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
+use crate::isa::{PAGE_OFFSET, WORDS_PER_PAGE};
 use crate::mouse::MouseQueue;
 
 pub const PHYSMEM_MAX: u32 = 0x7FF_FFFF;
@@ -129,6 +130,10 @@ const SD_DMA_OFFSET_MEM_ADDR: u32 = 0x0;
 const SD_DMA_OFFSET_SD_BLOCK: u32 = 0x4;
 const SD_DMA_OFFSET_LEN: u32 = 0x8;
 const SD_DMA_OFFSET_CTRL: u32 = 0xC;
+const SD_CTRL_START: u32 = SD_DMA_START + SD_DMA_OFFSET_CTRL;
+const SD_CTRL_END: u32 = SD_CTRL_START + 4;
+const SD2_CTRL_START: u32 = SD2_DMA_START + SD_DMA_OFFSET_CTRL;
+const SD2_CTRL_END: u32 = SD2_CTRL_START + 4;
 const SD_DMA_OFFSET_STATUS: u32 = 0x10;
 const SD_DMA_CTRL_START: u32 = 1 << 0;
 const SD_DMA_CTRL_DIR_RAM_TO_SD: u32 = 1 << 1;
@@ -237,9 +242,21 @@ fn word_bytes(word: u32, offset: u32, out: &mut [u8]) {
 // shared atomics they cost that core one or two locked stores on every tick,
 // which no other core pays.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct DeviceClock {
     pit_countdown: u32,
     audio_sample_countdown: u32,
+}
+
+impl DeviceClock {
+    // Account for ticks known to contain no expiry or sample. A stopped PIT
+    // stays at zero, and a running countdown may reach zero on the last tick.
+    pub(crate) fn skip_quiet_ticks(&mut self, ticks: u32, ticks_audio: bool) {
+        self.pit_countdown = self.pit_countdown.saturating_sub(ticks);
+        if ticks_audio {
+            self.audio_sample_countdown -= ticks;
+        }
+    }
 }
 
 // A range of guest memory outside RAM that is plain storage: reads return
@@ -764,6 +781,10 @@ impl Drop for SdCardGuard<'_> {
 pub struct Memory {
     ram: Box<[AtomicU32]>,
     mmio_lock: Mutex<()>,
+    // A burst holds a read guard while it assumes stable timing registers.
+    // Timing writes hold the write guard before publishing any new values.
+    // Bursts never access MMIO while holding this guard.
+    timing_writes: RwLock<()>,
     vga: VgaState,
     // Host key events waiting for the guest; `input_pending` mirrors
     // "non-empty" so every core can poll it each tick without locking.
@@ -803,6 +824,7 @@ impl Memory {
         Memory {
             ram: words,
             mmio_lock: Mutex::new(()),
+            timing_writes: RwLock::new(()),
             vga: VgaState::new(),
             input: Mutex::new(VecDeque::new()),
             input_pending: AtomicBool::new(false),
@@ -838,6 +860,30 @@ impl Memory {
             return Some(&self.ram[(addr / 4) as usize]);
         }
         self.vga_buffer(addr).map(|buffer| buffer.word(addr))
+    }
+
+    // Borrow a whole physical page of plain storage. Its words stay at
+    // fixed addresses for this Memory's lifetime and still require SeqCst
+    // accesses. Page zero goes through the usual null-address diagnostics.
+    pub(crate) fn storage_page(&self, page: u32) -> Option<&[AtomicU32; WORDS_PER_PAGE]> {
+        debug_assert_eq!(page & PAGE_OFFSET, 0);
+        if page == 0 {
+            return None;
+        }
+        let (words, offset) = if page < IO_START {
+            (&self.ram, page)
+        } else {
+            let buffer = self.vga_buffer(page)?;
+            (&buffer.words, page - buffer.base)
+        };
+        let start = (offset / 4) as usize;
+        words.get(start..start + WORDS_PER_PAGE)?.try_into().ok()
+    }
+
+    // Prevent another core from publishing a divider, PIT reload, or SD
+    // command until these instructions and their elapsed ticks are accounted for.
+    pub(crate) fn hold_timing_writes(&self) -> RwLockReadGuard<'_, ()> {
+        self.timing_writes.read().unwrap()
     }
 
     // Warn when guest code reads the null physical address.
@@ -1104,6 +1150,14 @@ impl Memory {
     // Write contiguous MMIO bytes. Caller holds `mmio_lock`. Writes that fall
     // inside one lock-free register are applied with a single store.
     fn write_mmio_bytes(&self, addr: u32, data: &[u8]) {
+        // These are naturally aligned register words. A store starting in one
+        // cannot cross into another. Only this slow path takes the write guard.
+        let _timing = matches!(
+            addr,
+            PIT_START..PIT_END | CLK_REG_START..CLK_REG_END
+                | SD_CTRL_START..SD_CTRL_END | SD2_CTRL_START..SD2_CTRL_END
+        )
+        .then(|| self.timing_writes.write().unwrap());
         if let Some((reg, base)) = self.lockfree_register(addr)
             && addr + data.len() as u32 <= base + 4 {
                 let mut value = reg.load(Ordering::SeqCst);
@@ -1305,6 +1359,23 @@ impl Memory {
     pub fn tick_sd_dma(&self) {
         self.tick_sd_card(0, SD_INTERRUPT_BIT);
         self.tick_sd_card(1, SD2_INTERRUPT_BIT);
+    }
+
+    // Maximum extra ticks after the serviced tick of a burst. Keep DMA beats
+    // interleaved with instructions while either card is active, and stop
+    // before an audio sample or PIT expiry. Caller holds the timing read guard.
+    pub(crate) fn quiet_device_ticks(&self, clock: &DeviceClock, ticks_audio: bool) -> u32 {
+        if self.pending_interrupt.load(Ordering::SeqCst) != 0
+            || self.sd_active.iter().any(|active| active.load(Ordering::SeqCst))
+        {
+            return 0;
+        }
+        let pit = if clock.pit_countdown == 0 && self.pit_reload.load(Ordering::SeqCst) == 0 {
+            u32::MAX
+        } else {
+            clock.pit_countdown
+        };
+        if ticks_audio { pit.min(clock.audio_sample_countdown) } else { pit }
     }
 
     // Advance one SD engine, moving at most one DMA word between the card and

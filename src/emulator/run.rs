@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::interrupts::InterruptController;
 use super::profiler::{CoreProfile, ProfileWindow};
-use super::{Emulator, build_memory, load_program};
+use super::{Emulator, build_memory, fast, load_program, tracing};
 use crate::audio::{AudioMode, AudioPlayback};
 use crate::graphics::Graphics;
 use crate::headless::{HeadlessOptions, run_headless, spawn_audio_capture};
@@ -207,6 +207,15 @@ fn run_core(
 ) -> CoreExit {
     let core = cpu.core_id as usize;
     cpu.count = 0;
+    if max_cycles == 0 && scheduler.is_none() && cpu.profile.is_none()
+        && cpu.watchpoints.is_empty() && !tracing() {
+        fast::run(&mut cpu, &shared.stop);
+        if cpu.halted {
+            shared.halted.store(true, Ordering::SeqCst);
+            shared.stop.store(true, Ordering::SeqCst);
+        }
+        return CoreExit { r1: cpu.regfile[1], profile: None };
+    }
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             break;

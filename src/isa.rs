@@ -1,6 +1,11 @@
 // Instruction-encoding numbers from docs/ISA.md shared by the emulator core,
 // its ALU, and the disassembler, so decoding and printing cannot disagree.
 
+// The low 12 address bits pass through the TLB unchanged (4 KiB pages).
+pub(crate) const PAGE_BYTES: usize = 4096;
+pub(crate) const PAGE_OFFSET: u32 = PAGE_BYTES as u32 - 1;
+pub(crate) const WORDS_PER_PAGE: usize = PAGE_BYTES / size_of::<u32>();
+
 // Major opcodes: bits 31..27 of every instruction. The memory and atomic
 // opcodes form contiguous blocks that are decoded by offset from the block's
 // first opcode, so only each block's endpoints are named.

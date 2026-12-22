@@ -51,6 +51,7 @@ pub(super) enum TlbAccess {
 
 // One resident mapping. `value` is the raw tlbw operand (PPN and flags).
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct TlbEntry {
     pid: u32,
     vpn: u32,
@@ -62,6 +63,7 @@ struct TlbEntry {
 
 // Fixed-capacity TLB for one core.
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Tlb {
     entries: Vec<TlbEntry>,
     next_seq: u64,

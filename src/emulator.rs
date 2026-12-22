@@ -19,12 +19,13 @@ use crate::isa::{
     OPC_ALU, OPC_ALU_IMM, OPC_LUI, OPC_MEM_WORD_ABS, OPC_MEM_BYTE_IMM, OPC_BRANCH_IMM,
     OPC_BRANCH_ABS_REG, OPC_BRANCH_REL_REG, OPC_TRAP, OPC_FETCH_ADD_ABS, OPC_FETCH_ADD_IMM,
     OPC_SWAP_ABS, OPC_SWAP_IMM, OPC_ADPC, OPC_COND_MOVE, OPC_PRIVILEGED, OP_SUB, OP_SUBB,
-    COND_MOVE_SET_BIT,
+    COND_MOVE_SET_BIT, PAGE_OFFSET,
 };
 use crate::memory::{DeviceClock, Memory, PHYSMEM_MAX, SdSlot};
 
 mod alu;
 mod debugger;
+mod fast;
 mod interrupts;
 pub mod profiler;
 mod program;
@@ -101,6 +102,34 @@ const FLAG_ZERO: u32 = 1 << 1;
 const FLAG_SIGN: u32 = 1 << 2;
 const FLAG_OVERFLOW: u32 = 1 << 3;
 const ALU_FLAGS: u32 = FLAG_CARRY | FLAG_ZERO | FLAG_SIGN | FLAG_OVERFLOW;
+// ISA branch condition codes run from always (0) through below or equal (18).
+const LAST_BRANCH_CONDITION: u32 = 18;
+const BRANCH_CONDITIONS: [u32; ALU_FLAGS as usize + 1] = branch_conditions();
+
+// Each flags pattern gives a bit set for each branch it would take. Build
+// this table from the ISA predicates so dispatch needs only a lookup and bit test.
+const fn branch_conditions() -> [u32; ALU_FLAGS as usize + 1] {
+    let mut table = [0; ALU_FLAGS as usize + 1];
+    let mut flags = 0;
+    while flags <= ALU_FLAGS {
+        let c = flags & FLAG_CARRY != 0;
+        let z = flags & FLAG_ZERO != 0;
+        let s = flags & FLAG_SIGN != 0;
+        let v = flags & FLAG_OVERFLOW != 0;
+        let conditions = [
+            true, z, !z, s, !s, c, !c, v, !v,
+            !z && !s, z || s, s == v && !z, s == v, s != v && !z,
+            s != v || z, !z && c, c || z, !c && !z, !c || z,
+        ];
+        let mut cond = 0;
+        while cond < conditions.len() {
+            table[flags as usize] |= (conditions[cond] as u32) << cond;
+            cond += 1;
+        }
+        flags += 1;
+    }
+    table
+}
 
 // IVT word indices (docs/ISA.md "Exceptions" and "Interrupts").
 const VEC_TRAP: u32 = 0x01;
@@ -114,6 +143,8 @@ const INTERRUPT_LINES_MASK: u32 = 0xFFFF;
 
 // General-purpose register aliased to KSP while in kernel mode.
 const SP_REG: u32 = 31;
+// Instruction size and fetch alignment in bytes, also the storage word size.
+const INSTRUCTION_BYTES: u32 = 4;
 // tlbw keeps the low 27 bits of rA (PPN and flags).
 const TLB_ENTRY_MASK: u32 = 0x07FF_FFFF;
 // trap encodings with any of these bits set are reserved.
@@ -244,6 +275,9 @@ pub struct Emulator {
     watchpoint_hit: Option<WatchpointHit>,
     // Present only when `--profile` is enabled; see profiler.rs.
     profile: Option<CoreProfile>,
+    // Differential tests compare vector and resume PC in delivery order.
+    #[cfg(test)]
+    handler_entries: Vec<(u32, u32)>,
 }
 
 // Build guest memory from a program image and optional raw SD images.
@@ -314,6 +348,8 @@ impl Emulator {
             watchpoints: Vec::new(),
             watchpoint_hit: None,
             profile: None,
+            #[cfg(test)]
+            handler_entries: Vec::new(),
         }
     }
 
@@ -334,7 +370,13 @@ impl Emulator {
 
     // Read a general-purpose register; r31 reads KSP in kernel mode.
     fn get_reg(&self, regnum: u32) -> u32 {
-        if regnum == SP_REG && self.get_kmode() {
+        self.get_reg_mode::<false>(regnum)
+    }
+
+    // A user burst has already checked PSR and cannot enter kernel mode.
+    #[inline]
+    fn get_reg_mode<const USER: bool>(&self, regnum: u32) -> u32 {
+        if !USER && regnum == SP_REG && self.get_kmode() {
             self.cregfile[CREG_KSP]
         } else {
             self.regfile[regnum as usize]
@@ -344,7 +386,13 @@ impl Emulator {
     // Write a general-purpose register; r0 is hardwired to zero and r31
     // writes KSP in kernel mode.
     fn write_reg(&mut self, regnum: u32, value: u32) {
-        if regnum == SP_REG && self.get_kmode() {
+        self.write_reg_mode::<false>(regnum, value);
+    }
+
+    // Use the ordinary register file directly when PSR is known to be zero.
+    #[inline]
+    fn write_reg_mode<const USER: bool>(&mut self, regnum: u32, value: u32) {
+        if !USER && regnum == SP_REG && self.get_kmode() {
             self.cregfile[CREG_KSP] = value;
         } else if regnum != 0 {
             self.regfile[regnum as usize] = value;
@@ -414,6 +462,8 @@ impl Emulator {
     // jump through the IVT. After `psr_inc` the core is in kernel mode, so the
     // vector is read physically (it cannot fault or hit watchpoints).
     fn enter_handler(&mut self, vector: u32, epc: u32, reason: &str) {
+        #[cfg(test)]
+        self.handler_entries.push((vector, epc));
         self.cregfile[CREG_EPC] = epc;
         self.cregfile[CREG_EFG] = self.cregfile[CREG_FLG];
         self.cregfile[CREG_IMR] &= !IMR_GLOBAL_ENABLE;
@@ -463,9 +513,9 @@ impl Emulator {
         self.enter_handler(VEC_TLB_MISS, self.pc, "tlb_miss");
     }
 
-    // Take the controller's pending bits into ISR; core 0 also advances the
-    // shared devices first. Device interrupts raised this tick become visible
-    // on the next tick.
+    // Take the controller's pending bits into ISR after core 0 advances the
+    // shared devices. PIT delivery is immediate. SD and audio edges raised
+    // during device advancement are routed at the next tick.
     fn collect_interrupts(&mut self) {
         let core = self.core_id as usize;
         self.interrupts
@@ -535,19 +585,20 @@ impl Emulator {
 
     // ---- Memory access ---------------------------------------------------
 
-    // Translate a virtual address. Kernel-mode addresses inside physical
-    // memory bypass the TLB. On a fault the TLBF bits are recorded for
-    // `raise_pending_tlb_miss` and None is returned.
-    fn translate(&mut self, vaddr: u32, access: Access) -> Option<u32> {
+    // Look up a page without changing the core. Kernel-mode addresses inside
+    // physical memory bypass the TLB.
+    fn translate_page(&self, vaddr: u32, access: Access) -> TlbAccess {
         let kmode = self.get_kmode();
         if kmode && vaddr <= PHYSMEM_MAX {
-            return Some(vaddr);
+            return TlbAccess::Hit(vaddr & !PAGE_OFFSET);
         }
-        match self
-            .tlb
-            .access(self.cregfile[CREG_PID], vaddr >> 12, access, kmode)
-        {
-            TlbAccess::Hit(page) => Some(page | (vaddr & 0xFFF)),
+        self.tlb.access(self.cregfile[CREG_PID], vaddr >> 12, access, kmode)
+    }
+
+    // Translate a virtual address, recording any fault for exception entry.
+    fn translate(&mut self, vaddr: u32, access: Access) -> Option<u32> {
+        match self.translate_page(vaddr, access) {
+            TlbAccess::Hit(page) => Some(page | (vaddr & PAGE_OFFSET)),
             TlbAccess::Fault(flags) => {
                 self.pending_tlb_fault = Some(flags);
                 None
@@ -728,6 +779,11 @@ impl Emulator {
     // clock-divider register gates instruction issue to every (div + 1)th tick.
     fn tick(&mut self) {
         self.service_interrupts();
+        self.finish_tick();
+    }
+
+    // Issue and account for one tick whose interrupts and devices were serviced.
+    fn finish_tick(&mut self) {
         // Sleep state after interrupt delivery decides whether this tick issues.
         let asleep = self.asleep;
         let divider = self.memory.clock_divider().wrapping_add(1).max(1);
@@ -760,8 +816,16 @@ impl Emulator {
         const MODES: [AddrMode; 3] = [AddrMode::Absolute, AddrMode::Relative, AddrMode::Immediate];
         let opcode = instr >> 27;
         match opcode {
-            OPC_ALU => self.alu_instr(instr, false),
-            OPC_ALU_IMM => self.alu_instr(instr, true),
+            OPC_ALU => {
+                if self.try_alu_instr::<false, false>(instr).is_none() {
+                    self.raise_invalid_instruction();
+                }
+            }
+            OPC_ALU_IMM => {
+                if self.try_alu_instr::<true, false>(instr).is_none() {
+                    self.raise_invalid_instruction();
+                }
+            }
             OPC_LUI => {
                 // lui: rA <- imm22 << 10
                 self.write_reg(field_a(instr), (instr & 0x3F_FFFF) << 10);
@@ -771,9 +835,21 @@ impl Emulator {
                 let group = (opcode - OPC_MEM_WORD_ABS) as usize;
                 self.mem_instr(instr, WIDTHS[group / 3], MODES[group % 3]);
             }
-            OPC_BRANCH_IMM => self.branch_imm(instr),
-            OPC_BRANCH_ABS_REG => self.branch_reg(instr, false),
-            OPC_BRANCH_REL_REG => self.branch_reg(instr, true),
+            OPC_BRANCH_IMM => {
+                if self.try_branch_imm(instr).is_none() {
+                    self.raise_invalid_instruction();
+                }
+            }
+            OPC_BRANCH_ABS_REG => {
+                if self.try_branch_reg::<false>(instr).is_none() {
+                    self.raise_invalid_instruction();
+                }
+            }
+            OPC_BRANCH_REL_REG => {
+                if self.try_branch_reg::<true>(instr).is_none() {
+                    self.raise_invalid_instruction();
+                }
+            }
             OPC_TRAP => self.trap_instr(instr),
             OPC_FETCH_ADD_ABS..=OPC_FETCH_ADD_IMM => self.atomic_instr(instr, AtomicOp::FetchAdd, MODES[(opcode - OPC_FETCH_ADD_ABS) as usize]),
             OPC_SWAP_ABS..=OPC_SWAP_IMM => self.atomic_instr(instr, AtomicOp::Swap, MODES[(opcode - OPC_SWAP_ABS) as usize]),
@@ -783,7 +859,11 @@ impl Emulator {
                 self.write_reg(field_a(instr), self.pc.wrapping_add(4).wrapping_add(imm));
                 self.advance();
             }
-            OPC_COND_MOVE => self.cond_move_instr(instr),
+            OPC_COND_MOVE => {
+                if self.try_cond_move(instr).is_none() {
+                    self.raise_invalid_instruction();
+                }
+            }
             OPC_PRIVILEGED => self.kernel_instr(instr),
             _ => self.raise_invalid_instruction(),
         }
@@ -792,12 +872,12 @@ impl Emulator {
     // cmov<cc> rA, rB / set<cc> rA: the condition sits in the branch-condition
     // field and is evaluated like a branch, except that code 0 ("always") is
     // not a valid encoding. Neither form changes the flags.
-    fn cond_move_instr(&mut self, instr: u32) {
+    fn try_cond_move(&mut self, instr: u32) -> Option<()> {
         let cond = field_a(instr);
-        let met = match self.branch_condition(cond) {
-            Some(met) if cond != 0 => met,
-            _ => return self.raise_invalid_instruction(),
-        };
+        if cond == 0 {
+            return None;
+        }
+        let met = self.branch_condition(cond)?;
         let r_a = (instr >> 5) & 0x1F;
         if instr & COND_MOVE_SET_BIT != 0 {
             self.write_reg(r_a, u32::from(met));
@@ -805,50 +885,41 @@ impl Emulator {
             self.write_reg(r_a, self.get_reg(instr & 0x1F));
         }
         self.advance();
+        Some(())
     }
 
-    // ALU instruction; the second operand is rC or a decoded immediate.
-    fn alu_instr(&mut self, instr: u32, imm_form: bool) {
+    // Execute an ALU instruction with rC or an immediate as operand two.
+    // Reserved immediate encodings leave registers, flags and PC untouched.
+    #[inline]
+    fn try_alu_instr<const IMM: bool, const USER: bool>(&mut self, instr: u32) -> Option<()> {
         let r_a = field_a(instr);
-        let lhs = self.get_reg(field_b(instr));
-        let (op, rhs) = if imm_form {
+        let lhs = self.get_reg_mode::<USER>(field_b(instr));
+        let (op, rhs) = if IMM {
             let op = (instr >> 12) & 0x1F;
-            match alu::decode_imm(op, instr & 0xFFF) {
-                Some(imm) => (op, imm),
-                None => return self.raise_invalid_instruction(),
-            }
+            (op, alu::decode_imm(op, instr & 0xFFF)?)
         } else {
-            ((instr >> 5) & 0x1F, self.get_reg(instr & 0x1F))
+            ((instr >> 5) & 0x1F, self.get_reg_mode::<USER>(instr & 0x1F))
         };
         let carry_in = self.cregfile[CREG_FLG] & FLAG_CARRY != 0;
-        let Some(out) = alu::evaluate(op, lhs, rhs, carry_in, imm_form) else {
-            return self.raise_invalid_instruction();
-        };
+        let out = alu::evaluate(op, lhs, rhs, carry_in, IMM)?;
         // Immediate subtractions compute imm - rB, so V uses that order.
-        let reversed = imm_form && (op == OP_SUB || op == OP_SUBB);
+        let reversed = IMM && (op == OP_SUB || op == OP_SUBB);
         let (a, b) = if reversed { (rhs, lhs) } else { (lhs, rhs) };
-        let mut flags = 0;
-        if out.carry {
-            flags |= FLAG_CARRY;
-        }
-        if out.value == 0 {
-            flags |= FLAG_ZERO;
-        }
-        if out.value >> 31 != 0 {
-            flags |= FLAG_SIGN;
-        }
-        if alu::overflow(op, a, b, out.value) {
-            flags |= FLAG_OVERFLOW;
-        }
-        self.write_reg(r_a, out.value);
+        let flags = u32::from(out.carry) * FLAG_CARRY
+            | u32::from(out.value == 0) * FLAG_ZERO
+            | ((out.value >> 31) * FLAG_SIGN)
+            | (u32::from(alu::overflow(op, a, b, out.value)) * FLAG_OVERFLOW);
+        self.write_reg_mode::<USER>(r_a, out.value);
         self.cregfile[CREG_FLG] = (self.cregfile[CREG_FLG] & !ALU_FLAGS) | flags;
         self.advance();
+        Some(())
     }
 
-    // Load/store with absolute, PC-relative, or immediate addressing.
-    fn mem_instr(&mut self, instr: u32, width: Width, mode: AddrMode) {
-        let r_a = field_a(instr);
-        let (addr, is_load, writeback) = match mode {
+    // Decode the effective address, load bit, and any deferred base register
+    // update. A fault leaves the base unchanged, including pre-increment.
+    #[inline]
+    fn memory_operands(&self, instr: u32, mode: AddrMode) -> (u32, bool, Option<(u32, u32)>) {
+        match mode {
             AddrMode::Absolute => {
                 // op | rA | rB | load | y(2) | z(2) | imm12; imm is shifted by z.
                 // y: 0 = offset, 1 = pre-increment, 2 = post-increment. y = 3
@@ -876,7 +947,13 @@ impl Emulator {
                 let addr = imm.wrapping_add(self.pc).wrapping_add(4);
                 (addr, (instr >> 21) & 1 != 0, None)
             }
-        };
+        }
+    }
+
+    // Load/store with absolute, PC-relative, or immediate addressing.
+    fn mem_instr(&mut self, instr: u32, width: Width, mode: AddrMode) {
+        let r_a = field_a(instr);
+        let (addr, is_load, writeback) = self.memory_operands(instr, mode);
         let ok = if is_load {
             match self.load(addr, width) {
                 Some(value) => {
@@ -928,62 +1005,39 @@ impl Emulator {
     }
 
     // Evaluate a branch condition code against FLG; None for undefined codes.
+    #[inline]
     fn branch_condition(&self, cond: u32) -> Option<bool> {
-        let flags = self.cregfile[CREG_FLG];
-        let carry = flags & FLAG_CARRY != 0;
-        let zero = flags & FLAG_ZERO != 0;
-        let sign = flags & FLAG_SIGN != 0;
-        let overflow = flags & FLAG_OVERFLOW != 0;
-        Some(match cond {
-            0 => true,                       // br
-            1 => zero,                       // bz
-            2 => !zero,                      // bnz
-            3 => sign,                       // bs
-            4 => !sign,                      // bns
-            5 => carry,                      // bc
-            6 => !carry,                     // bnc
-            7 => overflow,                   // bo
-            8 => !overflow,                  // bno
-            9 => !zero && !sign,             // bps
-            10 => zero || sign,              // bnps
-            11 => sign == overflow && !zero, // bg
-            12 => sign == overflow,          // bge
-            13 => sign != overflow && !zero, // bl
-            14 => sign != overflow || zero,  // ble
-            15 => !zero && carry,            // ba
-            16 => carry || zero,             // bae
-            17 => !carry && !zero,           // bb
-            18 => !carry || zero,            // bbe
-            _ => return None,
+        (cond <= LAST_BRANCH_CONDITION).then(|| {
+            BRANCH_CONDITIONS[(self.cregfile[CREG_FLG] & ALU_FLAGS) as usize] & (1 << cond) != 0
         })
     }
 
     // PC-relative branch: target = PC + 4 + sext(imm22) * 4.
-    fn branch_imm(&mut self, instr: u32) {
-        let Some(taken) = self.branch_condition(field_a(instr)) else {
-            return self.raise_invalid_instruction();
-        };
+    #[inline]
+    fn try_branch_imm(&mut self, instr: u32) -> Option<()> {
+        let taken = self.branch_condition(field_a(instr))?;
         if taken {
             let offset = alu::sign_extend(instr & 0x3F_FFFF, 22).wrapping_mul(4);
             self.pc = self.pc.wrapping_add(4).wrapping_add(offset);
         } else {
             self.advance();
         }
+        Some(())
     }
 
     // Register branch with link: rA <- PC + 4, then PC <- rB (absolute) or
     // PC + 4 + rB (relative). rB is read before rA is written.
-    fn branch_reg(&mut self, instr: u32, relative: bool) {
+    fn try_branch_reg<const RELATIVE: bool>(&mut self, instr: u32) -> Option<()> {
         let target = self.get_reg(instr & 0x1F);
-        let Some(taken) = self.branch_condition(field_a(instr)) else {
-            return self.raise_invalid_instruction();
-        };
+        let taken = self.branch_condition(field_a(instr))?;
         if !taken {
-            return self.advance();
+            self.advance();
+            return Some(());
         }
         let link = self.pc.wrapping_add(4);
         self.write_reg((instr >> 5) & 0x1F, link);
-        self.pc = if relative { link.wrapping_add(target) } else { target };
+        self.pc = if RELATIVE { link.wrapping_add(target) } else { target };
+        Some(())
     }
 
     // trap: enter the trap vector, resuming at the next instruction.

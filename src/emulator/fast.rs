@@ -4,10 +4,10 @@
 // A burst holds timing writes back and skips only ticks with no device work.
 //
 // Caches hold successful translations of plain-storage pages, separately for
-// each access permission. They are cleared before reference issue (including
-// any TLB write that can evict an unrelated page) and on interrupt entry from
-// user mode. Instructions and data are always loaded from SeqCst atomic
-// storage. In particular, writing code never needs explicit cache maintenance.
+// each access permission. Before use, compare PID, mode and TLB revision so
+// a stale translation cannot survive a mode switch, a TLB write or eviction.
+// Instructions and data are always loaded from SeqCst atomic storage. In
+// particular, writing code never needs explicit cache maintenance.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
@@ -74,6 +74,14 @@ struct Page<'memory> {
     words: &'memory [AtomicU32; WORDS_PER_PAGE],
 }
 
+// The core-local state on which a cached translation depends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TranslationContext {
+    pid: u32,
+    kernel: bool,
+    tlb_revision: u32,
+}
+
 impl Page<'_> {
     // The caller has matched the virtual page tag. Narrow accesses share the
     // containing word with their neighbours.
@@ -86,6 +94,7 @@ impl Page<'_> {
 // Per-run caches borrow the shared Memory for the lifetime of the core loop.
 struct FastCore<'memory> {
     memory: &'memory Memory,
+    context: Option<TranslationContext>,
     code: Option<Page<'memory>>,
     reads: [Option<Page<'memory>>; DATA_CACHE_PAGES],
     writes: [Option<Page<'memory>>; DATA_CACHE_PAGES],
@@ -97,6 +106,7 @@ impl<'memory> FastCore<'memory> {
     fn new(memory: &'memory Memory) -> Self {
         Self {
             memory,
+            context: None,
             code: None,
             reads: [None; DATA_CACHE_PAGES],
             writes: [None; DATA_CACHE_PAGES],
@@ -104,12 +114,15 @@ impl<'memory> FastCore<'memory> {
         }
     }
 
-    // Forget every permission after the reference path may have changed the
-    // TLB or PID, or when interrupts move execution from user to kernel mode.
-    fn clear(&mut self) {
-        self.code = None;
-        self.reads.fill(None);
-        self.writes.fill(None);
+    // Drop cached permissions after a translation change. Ordinary control
+    // register reads, EOI, and kernel-to-kernel handler entry can reuse them.
+    fn refresh_context(&mut self, context: TranslationContext) {
+        if self.context != Some(context) {
+            self.context = Some(context);
+            self.code = None;
+            self.reads.fill(None);
+            self.writes.fill(None);
+        }
     }
 
     // Use the architectural lookup on a cache miss. Whole storage pages can
@@ -253,28 +266,54 @@ impl<'memory> FastCore<'memory> {
     fn burst(&mut self, cpu: &mut Emulator) {
         let divided = self.memory.clock_divider() != 0;
         if divided && self.pit.is_none() {
-            self.clear();
+            self.context = None;
             cpu.tick();
             return;
         }
-        let was_kernel = cpu.get_kmode();
         if let Some(pit) = &mut self.pit {
             let ticks = cpu.count;
             cpu.service_interrupts_with(|memory, _| pit.poll(memory, ticks));
         } else {
             cpu.service_interrupts();
         }
-        if was_kernel != cpu.get_kmode() {
-            self.clear();
-        }
         if cpu.asleep {
             cpu.count = cpu.count.wrapping_add(1);
             return;
         }
         if divided {
-            self.clear();
+            self.context = None;
             cpu.finish_tick();
             return;
+        }
+
+        let context = TranslationContext {
+            pid: cpu.cregfile[CREG_PID],
+            kernel: cpu.get_kmode(),
+            tlb_revision: cpu.tlb.revision(),
+        };
+        self.refresh_context(context);
+        let base = cpu.pc & !PAGE_OFFSET;
+        if self.code.is_none_or(|page| page.base != base) {
+            self.code = Self::lookup(self.memory, cpu, base, Access::Execute);
+        }
+        let Some(page) = self.code.filter(|page| cpu.pc & PC_PAGE_TAG == page.base) else {
+            cpu.finish_tick();
+            return;
+        };
+        if context.kernel && self.memory.clock_divider() == 0 {
+            let instr = page.word(cpu.pc).load(SeqCst);
+            if matches!(
+                instr >> 27,
+                OPC_PRIVILEGED | OPC_TRAP | OPC_FETCH_ADD_ABS..=OPC_SWAP_IMM
+            ) {
+                // Common kernel boundaries issue one already serviced tick.
+                // This decoder can access MMIO, so take the timing guard only
+                // for the ordinary instructions that can run in a burst.
+                debug_assert!(cpu.pending_tlb_fault.is_none());
+                cpu.execute(instr);
+                cpu.count = cpu.count.wrapping_add(1);
+                return;
+            }
         }
 
         let timing = self.memory.hold_timing_writes();
@@ -291,17 +330,11 @@ impl<'memory> FastCore<'memory> {
                 );
                 limit = limit.min(quiet.saturating_add(1));
             }
-            let base = cpu.pc & !PAGE_OFFSET;
-            if self.code.is_none_or(|page| page.base != base) {
-                self.code = Self::lookup(self.memory, cpu, base, Access::Execute);
+            if context.kernel {
+                self.run_page::<false>(cpu, page, limit)
+            } else {
+                self.run_page::<true>(cpu, page, limit)
             }
-            self.code.map_or(0, |page| {
-                if cpu.get_kmode() {
-                    self.run_page::<false>(cpu, page, limit)
-                } else {
-                    self.run_page::<true>(cpu, page, limit)
-                }
-            })
         };
         if issued != 0 {
             if cpu.core_id == 0 {
@@ -311,7 +344,6 @@ impl<'memory> FastCore<'memory> {
             cpu.count = cpu.count.wrapping_add(issued);
         } else {
             drop(timing);
-            self.clear();
             cpu.finish_tick();
         }
     }

@@ -446,6 +446,48 @@ fn self_modified_code_is_fetched_again() {
     pair.memory(CODE, 12);
 }
 
+// A loop across two pages stays in one burst. Leaving for a page that cannot
+// be executed ends it, and the fault comes from the reference path.
+#[test]
+fn burst_follows_jumps_between_pages() {
+    const PAGE: u32 = PAGE_BYTES as u32;
+    const BACK: u32 = 0x3F_FFFF;
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    let count = (OPC_ALU_IMM << 27) | (1 << 22) | (1 << 17) | (OP_ADD << 12) | 1;
+    let jump = |words: u32| (OPC_BRANCH_IMM << 27) | (words & BACK);
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.map(0, VIRTUAL_CODE + PAGE, CODE + PAGE, USER_RWX);
+    pair.map(0, VIRTUAL_CODE + 2 * PAGE, CODE, USER_RWX & !4);
+    pair.reg(1, 0);
+    // Offsets count words from the instruction after the branch.
+    pair.write(CODE, count);
+    pair.write(CODE + 4, jump(PAGE / 4 - 2));
+    pair.write(CODE + PAGE, count);
+    pair.write(CODE + PAGE + 4, jump((PAGE / 4 + 2).wrapping_neg()));
+    pair.pc(VIRTUAL_CODE);
+    assert_eq!(
+        pair.burst(),
+        BURST_TICKS,
+        "a jump to another mapped page does not end the burst"
+    );
+    assert_eq!(
+        pair.cpu.regfile[1],
+        BURST_TICKS / 2,
+        "every other instruction counts"
+    );
+    for (pages, fault) in [(1, 4), (3, 0)] {
+        // From the second page to one without execute permission, and to one
+        // that is not mapped.
+        pair.write(CODE + PAGE + 4, jump(pages * PAGE / 4 - 2));
+        pair.pc(VIRTUAL_CODE);
+        assert_eq!(pair.burst(), 4, "the burst ends with the last good page");
+        pair.burst();
+        assert_eq!(pair.cpu.pc, HANDLER, "the fetch from the next page faults");
+        assert_eq!(pair.cpu.cregfile[CREG_TLBF], fault);
+    }
+}
+
 // The write must wait whichever core is in a burst, not only the writer's own.
 #[test]
 fn timing_write_waits_for_every_core() {

@@ -20,6 +20,8 @@ use crate::isa::{PAGE_OFFSET, WORDS_PER_PAGE};
 const BURST_TICKS: u32 = 512;
 // Separate direct-mapped caches avoid conflicts between load and store streams.
 const DATA_CACHE_PAGES: usize = 8;
+// Direct-mapped as well: a loop that calls functions uses several pages.
+const CODE_CACHE_PAGES: usize = 8;
 const PC_PAGE_TAG: u32 = !PAGE_OFFSET | (INSTRUCTION_BYTES - 1);
 
 // The PIT is driven by a 100 MHz clock (docs/mem_map.md).
@@ -95,7 +97,7 @@ impl Page<'_> {
 struct FastCore<'memory> {
     memory: &'memory Memory,
     context: Option<TranslationContext>,
-    code: Option<Page<'memory>>,
+    code: [Option<Page<'memory>>; CODE_CACHE_PAGES],
     reads: [Option<Page<'memory>>; DATA_CACHE_PAGES],
     writes: [Option<Page<'memory>>; DATA_CACHE_PAGES],
     pit: Option<RealTimePit>,
@@ -107,7 +109,7 @@ impl<'memory> FastCore<'memory> {
         Self {
             memory,
             context: None,
-            code: None,
+            code: [None; CODE_CACHE_PAGES],
             reads: [None; DATA_CACHE_PAGES],
             writes: [None; DATA_CACHE_PAGES],
             pit: None,
@@ -119,7 +121,7 @@ impl<'memory> FastCore<'memory> {
     fn refresh_context(&mut self, context: TranslationContext) {
         if self.context != Some(context) {
             self.context = Some(context);
-            self.code = None;
+            self.code.fill(None);
             self.reads.fill(None);
             self.writes.fill(None);
         }
@@ -145,6 +147,26 @@ impl<'memory> FastCore<'memory> {
             base,
             words: memory.storage_page(physical)?,
         })
+    }
+
+    // The page to execute from at the current PC. None if it is not a mapped
+    // page of plain storage or the PC is misaligned: the reference path then
+    // raises whatever that calls for.
+    #[inline]
+    fn code_page(&mut self, cpu: &Emulator) -> Option<Page<'memory>> {
+        let base = cpu.pc & !PAGE_OFFSET;
+        if cpu.pc & PC_PAGE_TAG != base {
+            return None;
+        }
+        let slot = (base as usize / crate::isa::PAGE_BYTES) % CODE_CACHE_PAGES;
+        if let Some(page) = self.code[slot]
+            && page.base == base
+        {
+            return Some(page);
+        }
+        let page = Self::lookup(self.memory, cpu, base, Access::Execute)?;
+        self.code[slot] = Some(page);
+        Some(page)
     }
 
     // Reuse a translation only for the same virtual page and access kind.
@@ -292,11 +314,7 @@ impl<'memory> FastCore<'memory> {
             tlb_revision: cpu.tlb.revision(),
         };
         self.refresh_context(context);
-        let base = cpu.pc & !PAGE_OFFSET;
-        if self.code.is_none_or(|page| page.base != base) {
-            self.code = Self::lookup(self.memory, cpu, base, Access::Execute);
-        }
-        let Some(page) = self.code.filter(|page| cpu.pc & PC_PAGE_TAG == page.base) else {
+        let Some(mut page) = self.code_page(cpu) else {
             cpu.finish_tick();
             return;
         };
@@ -330,11 +348,25 @@ impl<'memory> FastCore<'memory> {
                 );
                 limit = limit.min(quiet.saturating_add(1));
             }
-            if context.kernel {
-                self.run_page::<false>(cpu, page, limit)
-            } else {
-                self.run_page::<true>(cpu, page, limit)
+            let mut issued = 0;
+            loop {
+                issued += if context.kernel {
+                    self.run_page::<false>(cpu, page, limit - issued)
+                } else {
+                    self.run_page::<true>(cpu, page, limit - issued)
+                };
+                // Follow a jump to another page. A run that ended for any
+                // other reason still has its PC in this one, at an instruction
+                // for the reference path.
+                if issued == limit || cpu.pc & !PAGE_OFFSET == page.base {
+                    break;
+                }
+                let Some(next) = self.code_page(cpu) else {
+                    break;
+                };
+                page = next;
             }
+            issued
         };
         if issued != 0 {
             if cpu.core_id == 0 {

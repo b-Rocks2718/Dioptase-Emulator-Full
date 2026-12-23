@@ -817,6 +817,11 @@ pub struct Memory {
     // lock and skips an idle card. (It used to lock both cards on every
     // tick, which made core 0 run at a third of the other cores' speed.)
     sd_active: [AtomicBool; 2],
+    // Counts the bytes the guest has stored to either card's registers. A
+    // transfer takes microseconds, too short to be sure to see it in
+    // `sd_active` from another thread; a count that has changed tells that
+    // the guest used a card in the meantime.
+    sd_stores: AtomicU32,
     audio: Mutex<AudioDevice>,
     // Mirrors AUDIO_CTRL.ENABLE while holding the audio lock, so an idle
     // core 0 can decide whether tick-driven audio still needs device ticks.
@@ -854,6 +859,7 @@ impl Memory {
                 Mutex::new(SdCard::new(sd_dma_ticks_per_word)),
             ],
             sd_active: [AtomicBool::new(false), AtomicBool::new(false)],
+            sd_stores: AtomicU32::new(0),
             audio: Mutex::new(AudioDevice::new()),
             audio_enabled: AtomicBool::new(false),
             pending_interrupt: AtomicU32::new(0),
@@ -1404,6 +1410,7 @@ impl Memory {
     // may start an init sequence or a DMA, and raise the card's interrupt if
     // the store calls for it.
     fn write_sd_reg_byte(&self, index: usize, offset: u32, data: u8, interrupt_bit: u32) {
+        self.sd_stores.fetch_add(1, Ordering::SeqCst);
         let raise = self.sd_card_mut(index).write_reg_byte(offset, data);
         if raise {
             self.raise_pending_interrupt(interrupt_bit);
@@ -1436,8 +1443,14 @@ impl Memory {
     }
 
     // Whether either DMA engine has active work whose rate is counted in ticks.
-    fn sd_needs_ticks(&self) -> bool {
+    pub(crate) fn sd_needs_ticks(&self) -> bool {
         self.sd_active.iter().any(|active| active.load(Ordering::SeqCst))
+    }
+
+    // How many bytes the guest has stored to the SD cards' registers so far
+    // (wrapping); it cannot start a transfer without changing this.
+    pub(crate) fn sd_stores(&self) -> u32 {
+        self.sd_stores.load(Ordering::SeqCst)
     }
 
     // Core 0 keeps ticking while active DMA or emulated PCM needs service.

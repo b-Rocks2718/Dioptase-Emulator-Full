@@ -14,7 +14,7 @@ Run the emulator with `cargo run -- --ram <file>.hex [--sd0 <sd0.bin>] [--sd1 <s
 
 You can also pass positional files in order: `cargo run -- <ram.hex> [sd0.bin] [sd1.bin]`
 
-Use the `--vga` flag to open a window with the VGA output
+Use the `--vga` flag to open a window with the VGA output. Closing the window, or pressing Esc in it, stops the guest wherever it is once it has left the SD cards alone for 200 ms (2 s at most). The emulator then writes the `--sd0-out`/`--sd1-out` images and exits with status 0, without a result to print. The images hold what the guest has sent to the cards by then, not what it still keeps in memory.
 
 Use the `--audio` flag to pipe the emulated `25 kHz` mono `s16le` PCM audio stream to a host player. Outside WSL the player is `ffplay` (requires `ffplay` on `PATH`). Under WSL the emulator instead streams to a Windows `waveOut` player run through `powershell.exe` (`src/wsl_pcm_player.ps1`), because WSLg's PulseAudio sink falls progressively behind on long streams. Set `DIOPTASE_AUDIO_PLAYER` to `ffplay`, `windows`, or `auto` (default) to override the choice.
 

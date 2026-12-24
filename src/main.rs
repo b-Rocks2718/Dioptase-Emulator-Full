@@ -308,10 +308,15 @@ fn main() {
     .unwrap_or_else(|err| fail(err));
     write_profile(options.profile_path.as_deref(), &run.profiles, symbols.as_ref());
     let memory: &Memory = &run.memory;
-    // A headless run normally ends at its scripted exit frame, not a halt.
-    if run.result.is_none() && options.config.headless.is_some() {
+    // A headless run normally ends at its scripted exit frame, and a window can
+    // be closed while the guest still runs; neither is a halt.
+    if run.result.is_none() && (options.config.headless.is_some() || run.window_closed) {
         write_sd_exports(&options, |slot| memory.dump_sd_image(slot));
-        println!("headless run stopped");
+        println!("{}", if run.window_closed {
+            "window closed while the guest was running"
+        } else {
+            "headless run stopped"
+        });
         return;
     }
     // Programs return a value in r1; a missing result means the cycle budget ran out.

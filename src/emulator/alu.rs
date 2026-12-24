@@ -11,7 +11,6 @@
 //   shifts every source bit out; for lslc/lsrc the incoming carry lands in
 //   bit 31/bit 0 respectively. Rotates use the amount modulo 32.
 // - asr by 32 or more fills the result with the sign bit (0 or 0xFFFFFFFF).
-//   docs/ISA.md does not state this case; it is the continuation of asr by 31.
 // - Multiplies, divides, and bit counts clear Carry. Division never traps:
 //   a zero divisor yields an all-ones quotient and leaves the dividend as the
 //   remainder, and 0x80000000 / -1 yields 0x80000000 remainder 0. Both cases
@@ -36,6 +35,7 @@ pub(super) struct AluOutput {
 }
 
 // Sign-extend the low `bits` bits of `value` to 32 bits.
+#[inline]
 pub(super) fn sign_extend(value: u32, bits: u32) -> u32 {
     let shift = 32 - bits;
     (((value << shift) as i32) >> shift) as u32
@@ -45,6 +45,7 @@ pub(super) fn sign_extend(value: u32, bits: u32) -> u32 {
 // Bitwise ops use the `yy` byte-lane encoding, shifts use a 5-bit amount, and
 // arithmetic ops sign-extend 12 bits. Returns None for ops with no immediate
 // form, which must raise an invalid-instruction exception.
+#[inline]
 pub(super) fn decode_imm(op: u32, imm: u32) -> Option<u32> {
     match op {
         OP_AND..=OP_NOT => Some((imm & 0xFF) << (8 * ((imm >> 8) & 3))),
@@ -88,6 +89,7 @@ fn subtract(lhs: u32, rhs: u32, carry_in: bool) -> AluOutput {
 // Immediate sub/subb compute `rhs - lhs` (docs/ISA.md: `sub rA, rB, i` is
 // `i - rB`). Returns None for undefined ops so the caller raises an
 // invalid-instruction exception without touching any state.
+#[inline(always)]
 pub(super) fn evaluate(op: u32, lhs: u32, rhs: u32, carry_in: bool, imm_form: bool) -> Option<AluOutput> {
     if op > OP_POPC || (imm_form && !has_imm_form(op)) {
         return None;
@@ -136,9 +138,12 @@ pub(super) fn evaluate(op: u32, lhs: u32, rhs: u32, carry_in: bool, imm_form: bo
                 carry: lost_right(lhs, rhs),
             }
         }
-        OP_ADD | OP_ADDC => {
-            let carry_add = if op == OP_ADDC { u64::from(c) } else { 0 };
-            let wide = u64::from(lhs) + u64::from(rhs) + carry_add;
+        OP_ADD => {
+            let (value, carry) = lhs.overflowing_add(rhs);
+            AluOutput { value, carry }
+        }
+        OP_ADDC => {
+            let wide = u64::from(lhs) + u64::from(rhs) + u64::from(c);
             AluOutput {
                 value: wide as u32,
                 carry: wide >> 32 != 0,
@@ -180,20 +185,17 @@ pub(super) fn evaluate(op: u32, lhs: u32, rhs: u32, carry_in: bool, imm_form: bo
 // implementation-defined for them. The remaining ops use the addition rule;
 // docs/ISA.md does not define V for the non-arithmetic ones and this matches
 // the emulator's historical behavior.
+#[inline]
 pub(super) fn overflow(op: u32, a: u32, b: u32, result: u32) -> bool {
-    match op {
-        OP_DIV | OP_MOD => b == 0 || (a == 0x8000_0000 && b == u32::MAX),
-        OP_DIVU | OP_MODU => b == 0,
-        OP_MUL | OP_MULH | OP_MULHU | OP_CLZ | OP_CTZ | OP_POPC => false,
-        _ => {
-            let (a, b, r) = (a >> 31, b >> 31, result >> 31);
-            if op == OP_SUB || op == OP_SUBB {
-                r != a && a != b
-            } else {
-                r != a && a == b
-            }
-        }
+    if op >= OP_MUL {
+        return match op {
+            OP_DIV | OP_MOD => b == 0 || (a == 0x8000_0000 && b == u32::MAX),
+            OP_DIVU | OP_MODU => b == 0,
+            _ => false,
+        };
     }
+    let different_signs = ((a ^ b) as i32) < 0;
+    ((a ^ result) as i32) < 0 && different_signs == matches!(op, OP_SUB | OP_SUBB)
 }
 
 #[cfg(test)]

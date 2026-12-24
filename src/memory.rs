@@ -36,8 +36,10 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
+use crate::emulator::{MAX_CORES, WakeCores};
+use crate::isa::{PAGE_OFFSET, WORDS_PER_PAGE};
 use crate::mouse::MouseQueue;
 
 pub const PHYSMEM_MAX: u32 = 0x7FF_FFFF;
@@ -129,6 +131,10 @@ const SD_DMA_OFFSET_MEM_ADDR: u32 = 0x0;
 const SD_DMA_OFFSET_SD_BLOCK: u32 = 0x4;
 const SD_DMA_OFFSET_LEN: u32 = 0x8;
 const SD_DMA_OFFSET_CTRL: u32 = 0xC;
+const SD_CTRL_START: u32 = SD_DMA_START + SD_DMA_OFFSET_CTRL;
+const SD_CTRL_END: u32 = SD_CTRL_START + 4;
+const SD2_CTRL_START: u32 = SD2_DMA_START + SD_DMA_OFFSET_CTRL;
+const SD2_CTRL_END: u32 = SD2_CTRL_START + 4;
 const SD_DMA_OFFSET_STATUS: u32 = 0x10;
 const SD_DMA_CTRL_START: u32 = 1 << 0;
 const SD_DMA_CTRL_DIR_RAM_TO_SD: u32 = 1 << 1;
@@ -147,6 +153,7 @@ const SD_INIT_TICKS: u32 = 32;
 
 // ---- Audio device -------------------------------------------------------------
 const AUDIO_OFFSET_CTRL: u32 = 0x0;
+const AUDIO_CTRL_END: u32 = AUDIO_REGS_START + AUDIO_OFFSET_CTRL + 4;
 const AUDIO_OFFSET_STATUS: u32 = 0x4;
 const AUDIO_OFFSET_WRITE_IDX: u32 = 0x8;
 const AUDIO_OFFSET_READ_IDX: u32 = 0xC;
@@ -237,9 +244,21 @@ fn word_bytes(word: u32, offset: u32, out: &mut [u8]) {
 // shared atomics they cost that core one or two locked stores on every tick,
 // which no other core pays.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct DeviceClock {
     pit_countdown: u32,
     audio_sample_countdown: u32,
+}
+
+impl DeviceClock {
+    // Account for ticks known to contain no expiry or sample. A stopped PIT
+    // stays at zero, and a running countdown may reach zero on the last tick.
+    pub(crate) fn skip_quiet_ticks(&mut self, ticks: u32, ticks_audio: bool) {
+        self.pit_countdown = self.pit_countdown.saturating_sub(ticks);
+        if ticks_audio {
+            self.audio_sample_countdown -= ticks;
+        }
+    }
 }
 
 // A range of guest memory outside RAM that is plain storage: reads return
@@ -760,10 +779,25 @@ impl Drop for SdCardGuard<'_> {
     }
 }
 
+// One core's side of `Memory::timing_writes`. Every burst takes and releases
+// it, so it has host cache lines to itself: cores that shared one would spend
+// most of a short burst waiting for each other's (128 bytes, because adjacent
+// 64-byte lines are fetched in pairs).
+#[repr(align(128))]
+#[derive(Default)]
+struct TimingGuard(RwLock<()>);
+
 // Guest RAM, MMIO devices, and their architecturally visible state.
 pub struct Memory {
     ram: Box<[AtomicU32]>,
     mmio_lock: Mutex<()>,
+    // A burst holds its own core's read guard while it assumes stable timing
+    // registers. Timing writes hold the write guards of all cores before
+    // publishing any new values; `mmio_lock` keeps them from taking those at
+    // the same time as another write. Bursts never access MMIO while holding
+    // a guard.
+    timing_writes: [TimingGuard; MAX_CORES],
+    wakes: Option<Arc<WakeCores>>,
     vga: VgaState,
     // Host key events waiting for the guest; `input_pending` mirrors
     // "non-empty" so every core can poll it each tick without locking.
@@ -783,7 +817,15 @@ pub struct Memory {
     // lock and skips an idle card. (It used to lock both cards on every
     // tick, which made core 0 run at a third of the other cores' speed.)
     sd_active: [AtomicBool; 2],
+    // Counts the bytes the guest has stored to either card's registers. A
+    // transfer takes microseconds, too short to be sure to see it in
+    // `sd_active` from another thread; a count that has changed tells that
+    // the guest used a card in the meantime.
+    sd_stores: AtomicU32,
     audio: Mutex<AudioDevice>,
+    // Mirrors AUDIO_CTRL.ENABLE while holding the audio lock, so an idle
+    // core 0 can decide whether tick-driven audio still needs device ticks.
+    audio_enabled: AtomicBool,
     // Device interrupt bits raised since core 0 last collected them.
     pending_interrupt: AtomicU32,
     use_uart_rx: bool,
@@ -803,6 +845,8 @@ impl Memory {
         Memory {
             ram: words,
             mmio_lock: Mutex::new(()),
+            timing_writes: Default::default(),
+            wakes: None,
             vga: VgaState::new(),
             input: Mutex::new(VecDeque::new()),
             input_pending: AtomicBool::new(false),
@@ -815,7 +859,9 @@ impl Memory {
                 Mutex::new(SdCard::new(sd_dma_ticks_per_word)),
             ],
             sd_active: [AtomicBool::new(false), AtomicBool::new(false)],
+            sd_stores: AtomicU32::new(0),
             audio: Mutex::new(AudioDevice::new()),
+            audio_enabled: AtomicBool::new(false),
             pending_interrupt: AtomicU32::new(0),
             use_uart_rx,
         }
@@ -838,6 +884,43 @@ impl Memory {
             return Some(&self.ram[(addr / 4) as usize]);
         }
         self.vga_buffer(addr).map(|buffer| buffer.word(addr))
+    }
+
+    // Borrow a whole physical page of plain storage. Its words stay at
+    // fixed addresses for this Memory's lifetime and still require SeqCst
+    // accesses. Page zero goes through the usual null-address diagnostics.
+    pub(crate) fn storage_page(&self, page: u32) -> Option<&[AtomicU32; WORDS_PER_PAGE]> {
+        debug_assert_eq!(page & PAGE_OFFSET, 0);
+        if page == 0 {
+            return None;
+        }
+        let (words, offset) = if page < IO_START {
+            (&self.ram, page)
+        } else {
+            let buffer = self.vga_buffer(page)?;
+            (&buffer.words, page - buffer.base)
+        };
+        let start = (offset / 4) as usize;
+        words.get(start..start + WORDS_PER_PAGE)?.try_into().ok()
+    }
+
+    // Prevent another core from publishing a divider, PIT reload, or SD
+    // command until these instructions and their elapsed ticks are accounted for.
+    pub(crate) fn hold_timing_writes(&self, core: u32) -> RwLockReadGuard<'_, ()> {
+        self.timing_writes[core as usize].0.read().unwrap()
+    }
+
+    // Share wake slots before handing memory to the cores and display.
+    pub(crate) fn set_wakes(&mut self, wakes: Option<Arc<WakeCores>>) {
+        self.wakes = wakes;
+    }
+
+    // Input, new DMA work, and device edges all need core 0 to poll devices.
+    // Callers publish the relevant state before sending this notification.
+    fn wake_device_core(&self) {
+        if let Some(wakes) = &self.wakes {
+            wakes.notify(0);
+        }
     }
 
     // Warn when guest code reads the null physical address.
@@ -870,6 +953,8 @@ impl Memory {
         let mut queue = self.input.lock().unwrap();
         queue.push_back(event);
         self.input_pending.store(true, Ordering::SeqCst);
+        drop(queue);
+        self.wake_device_core();
     }
 
     // Pop the next queued input event (0 if none).
@@ -892,6 +977,8 @@ impl Memory {
         let mut queue = self.mouse.lock().unwrap();
         queue.push(buttons, dx, dy, wheel);
         self.mouse_pending.store(!queue.is_empty(), Ordering::SeqCst);
+        drop(queue);
+        self.wake_device_core();
     }
 
     // Pop the oldest mouse event word (0 if none).
@@ -912,9 +999,15 @@ impl Memory {
         self.clk_divider.load(Ordering::SeqCst)
     }
 
+    // The programmed reload applies when the core-0 timer reaches its deadline.
+    pub(crate) fn pit_reload(&self) -> u32 {
+        self.pit_reload.load(Ordering::SeqCst)
+    }
+
     // Publish a device interrupt without discarding concurrently raised ones.
     pub fn raise_pending_interrupt(&self, interrupt_bit: u32) {
         self.pending_interrupt.fetch_or(interrupt_bit, Ordering::SeqCst);
+        self.wake_device_core();
     }
 
     // Take (and clear) the device interrupts raised since the last call.
@@ -939,27 +1032,26 @@ impl Memory {
 
     // Read an aligned little-endian halfword (the address is aligned down).
     pub fn read_u16(&self, addr: u32) -> u16 {
+        let addr = addr & !1;
+        if let Some(word) = self.storage_word(addr) {
+            Self::warn_null_read(addr);
+            return (word.load(Ordering::SeqCst) >> (8 * (addr % 4))) as u16;
+        }
         let mut bytes = [0; 2];
-        self.read_aligned(addr & !1, &mut bytes);
+        self.mmio_transaction(|m| m.read_mmio_bytes(addr, &mut bytes));
         u16::from_le_bytes(bytes)
     }
 
     // Read an aligned little-endian word (the address is aligned down).
     pub fn read_u32(&self, addr: u32) -> u32 {
+        let addr = addr & !3;
+        if let Some(word) = self.storage_word(addr) {
+            Self::warn_null_read(addr);
+            return word.load(Ordering::SeqCst);
+        }
         let mut bytes = [0; 4];
-        self.read_aligned(addr & !3, &mut bytes);
+        self.mmio_transaction(|m| m.read_mmio_bytes(addr, &mut bytes));
         u32::from_le_bytes(bytes)
-    }
-
-    // Read an aligned 2- or 4-byte value, which is either inside one word of
-    // storage or all device registers.
-    fn read_aligned(&self, addr: u32, out: &mut [u8]) {
-        let Some(word) = self.storage_word(addr) else {
-            self.mmio_transaction(|m| m.read_mmio_bytes(addr, out));
-            return;
-        };
-        Self::warn_null_read(addr);
-        word_bytes(word.load(Ordering::SeqCst), addr % 4, out);
     }
 
     // Write one byte to RAM or MMIO.
@@ -1104,6 +1196,15 @@ impl Memory {
     // Write contiguous MMIO bytes. Caller holds `mmio_lock`. Writes that fall
     // inside one lock-free register are applied with a single store.
     fn write_mmio_bytes(&self, addr: u32, data: &[u8]) {
+        // These are naturally aligned register words. A store starting in one
+        // cannot cross into another. Only this slow path takes write guards.
+        let changes_timing = matches!(
+            addr,
+            PIT_START..PIT_END | CLK_REG_START..CLK_REG_END
+                | SD_CTRL_START..SD_CTRL_END | SD2_CTRL_START..SD2_CTRL_END
+        );
+        let _timing = changes_timing
+            .then(|| self.timing_writes.each_ref().map(|guard| guard.0.write().unwrap()));
         if let Some((reg, base)) = self.lockfree_register(addr)
             && addr + data.len() as u32 <= base + 4 {
                 let mut value = reg.load(Ordering::SeqCst);
@@ -1111,10 +1212,20 @@ impl Memory {
                     value = with_byte(value, addr - base + i as u32, *byte);
                 }
                 reg.store(value, Ordering::SeqCst);
+                if base == CLK_REG_START {
+                    if let Some(wakes) = &self.wakes {
+                        wakes.notify_all();
+                    }
+                } else {
+                    self.wake_device_core();
+                }
                 return;
             }
         for (i, byte) in data.iter().enumerate() {
             self.write_mmio_byte(addr + i as u32, *byte);
+        }
+        if changes_timing || (AUDIO_REGS_START..AUDIO_CTRL_END).contains(&addr) {
+            self.wake_device_core();
         }
     }
 
@@ -1204,7 +1315,11 @@ impl Memory {
                 self.audio.lock().unwrap().ring[(addr - AUDIO_RING_BUFFER_START) as usize] = data
             }
             AUDIO_REGS_START..AUDIO_REGS_END => {
-                self.audio.lock().unwrap().write_reg_byte(addr - AUDIO_REGS_START, data)
+                let mut audio = self.audio.lock().unwrap();
+                audio.write_reg_byte(addr - AUDIO_REGS_START, data);
+                if addr == AUDIO_REGS_START + AUDIO_OFFSET_CTRL {
+                    self.audio_enabled.store(audio.enabled(), Ordering::SeqCst);
+                }
             }
             SPRITE_REGISTERS_START..SPRITE_REGISTERS_END => {
                 let offset = addr - SPRITE_REGISTERS_START;
@@ -1295,6 +1410,7 @@ impl Memory {
     // may start an init sequence or a DMA, and raise the card's interrupt if
     // the store calls for it.
     fn write_sd_reg_byte(&self, index: usize, offset: u32, data: u8, interrupt_bit: u32) {
+        self.sd_stores.fetch_add(1, Ordering::SeqCst);
         let raise = self.sd_card_mut(index).write_reg_byte(offset, data);
         if raise {
             self.raise_pending_interrupt(interrupt_bit);
@@ -1303,18 +1419,48 @@ impl Memory {
 
     // Advance both SD engines by one device tick.
     pub fn tick_sd_dma(&self) {
-        self.tick_sd_card(0, SD_INTERRUPT_BIT);
-        self.tick_sd_card(1, SD2_INTERRUPT_BIT);
+        if self.sd_active[0].load(Ordering::SeqCst) {
+            self.tick_sd_card(0, SD_INTERRUPT_BIT);
+        }
+        if self.sd_active[1].load(Ordering::SeqCst) {
+            self.tick_sd_card(1, SD2_INTERRUPT_BIT);
+        }
     }
 
-    // Advance one SD engine, moving at most one DMA word between the card and
-    // guest memory. The card lock is not held across the guest-memory access.
-    // An idle card is left alone without taking its lock: a tick changes
-    // nothing about it (SdCard::tick), and this runs on every tick of core 0.
-    fn tick_sd_card(&self, index: usize, interrupt_bit: u32) {
-        if !self.sd_active[index].load(Ordering::SeqCst) {
-            return;
+    // Maximum extra ticks after the serviced tick of a burst. Keep DMA beats
+    // interleaved with instructions while either card is active, and stop
+    // before an audio sample or PIT expiry. Caller holds the timing read guard.
+    pub(crate) fn quiet_device_ticks(&self, clock: &DeviceClock, ticks_audio: bool, ticks_pit: bool) -> u32 {
+        if self.pending_interrupt.load(Ordering::SeqCst) != 0 || self.sd_needs_ticks() {
+            return 0;
         }
+        let pit = if !ticks_pit || (clock.pit_countdown == 0 && self.pit_reload() == 0) {
+            u32::MAX
+        } else {
+            clock.pit_countdown
+        };
+        if ticks_audio { pit.min(clock.audio_sample_countdown) } else { pit }
+    }
+
+    // Whether either DMA engine has active work whose rate is counted in ticks.
+    pub(crate) fn sd_needs_ticks(&self) -> bool {
+        self.sd_active.iter().any(|active| active.load(Ordering::SeqCst))
+    }
+
+    // How many bytes the guest has stored to the SD cards' registers so far
+    // (wrapping); it cannot start a transfer without changing this.
+    pub(crate) fn sd_stores(&self) -> u32 {
+        self.sd_stores.load(Ordering::SeqCst)
+    }
+
+    // Core 0 keeps ticking while active DMA or emulated PCM needs service.
+    pub(crate) fn devices_need_ticks(&self, ticks_audio: bool) -> bool {
+        self.sd_needs_ticks() || (ticks_audio && self.audio_enabled.load(Ordering::SeqCst))
+    }
+
+    // Advance an active SD engine, transferring at most one DMA word. The
+    // card lock is released across guest-memory access, which can reach MMIO.
+    fn tick_sd_card(&self, index: usize, interrupt_bit: u32) {
         let action = self.sd_card_mut(index).tick();
         let SdTick::Transfer {
             mem_addr,
@@ -1367,7 +1513,7 @@ impl Memory {
             clock.pit_countdown -= 1;
             return false;
         }
-        let reload = self.pit_reload.load(Ordering::SeqCst);
+        let reload = self.pit_reload();
         if reload == 0 {
             return false;
         }

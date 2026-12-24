@@ -51,6 +51,7 @@ pub(super) enum TlbAccess {
 
 // One resident mapping. `value` is the raw tlbw operand (PPN and flags).
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct TlbEntry {
     pid: u32,
     vpn: u32,
@@ -62,9 +63,13 @@ struct TlbEntry {
 
 // Fixed-capacity TLB for one core.
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Tlb {
     entries: Vec<TlbEntry>,
     next_seq: u64,
+    // Changes on every TLB mutation. The fast core checks for changes after
+    // at most one reference instruction, so wraparound cannot hide a write.
+    revision: u32,
     // Diagnostic only (the profiler's flush re-miss count); never affects
     // translation. Keys (global, pid, vpn) of a same-size TLB that receives
     // the same fills and `tlbi`s but ignores `tlbc`, oldest first: a real
@@ -78,8 +83,14 @@ impl Tlb {
         Tlb {
             entries: Vec::with_capacity(TLB_ENTRIES),
             next_seq: 0,
+            revision: 0,
             shadow: Vec::with_capacity(TLB_ENTRIES),
         }
+    }
+
+    // Identifies the current set of mappings and permissions to the local core.
+    pub(super) fn revision(&self) -> u32 {
+        self.revision
     }
 
     // Index of the private entry for (pid, vpn), if resident.
@@ -137,6 +148,7 @@ impl Tlb {
 
     // Insert or replace a mapping (tlbw), evicting at capacity.
     pub fn write(&mut self, pid: u32, vpn: u32, value: u32) {
+        self.revision = self.revision.wrapping_add(1);
         let global = value & TLB_FLAG_GLOBAL != 0;
         let existing = if global {
             self.find_global(vpn)
@@ -184,6 +196,7 @@ impl Tlb {
 
     // Remove both the private (pid, vpn) and the global vpn mapping (tlbi).
     pub fn invalidate(&mut self, pid: u32, vpn: u32) {
+        self.revision = self.revision.wrapping_add(1);
         self.entries
             .retain(|e| !(e.vpn == vpn && (e.global || e.pid == pid)));
         self.shadow
@@ -192,6 +205,7 @@ impl Tlb {
 
     // Remove every mapping (tlbc). The diagnostic shadow keeps its keys.
     pub fn clear(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.entries.clear();
     }
 

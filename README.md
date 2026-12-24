@@ -14,7 +14,7 @@ Run the emulator with `cargo run -- --ram <file>.hex [--sd0 <sd0.bin>] [--sd1 <s
 
 You can also pass positional files in order: `cargo run -- <ram.hex> [sd0.bin] [sd1.bin]`
 
-Use the `--vga` flag to open a window with the VGA output
+Use the `--vga` flag to open a window with the VGA output. Closing the window, or pressing Esc in it, stops the guest wherever it is once it has left the SD cards alone for 200 ms (2 s at most). The emulator then writes the `--sd0-out`/`--sd1-out` images and exits with status 0, without a result to print. The images hold what the guest has sent to the cards by then, not what it still keeps in memory.
 
 Use the `--audio` flag to pipe the emulated `25 kHz` mono `s16le` PCM audio stream to a host player. Outside WSL the player is `ffplay` (requires `ffplay` on `PATH`). Under WSL the emulator instead streams to a Windows `waveOut` player run through `powershell.exe` (`src/wsl_pcm_player.ps1`), because WSLg's PulseAudio sink falls progressively behind on long streams. Set `DIOPTASE_AUDIO_PLAYER` to `ffplay`, `windows`, or `auto` (default) to override the choice.
 
@@ -27,6 +27,14 @@ With `--vga`, host mouse motion, left/right/middle buttons, and the scroll wheel
 Use the `--debug` flag to start an interactive debugger (label breakpoints require `.debug` files built with assembler `--debug`)
 
 Use `--sched` to change the scheduling of when cores run. Options are `free`, `rr` (round robin), and `random`.
+
+In unrestricted `free` runs, cores execute bursts of up to 512 instructions
+between interrupt polls. Traps, atomics, privileged instructions, exceptions,
+and every access to a device register end a burst; RAM and the VGA buffers are
+accessed within one. Core 0 advances the device clocks and services SD DMA
+and tick-driven audio at their tick boundaries.
+Round-robin and random scheduling, a nonzero clock divider, cycle budgets,
+interrupt tracing, profiling, and the debugger use single-tick execution.
 
 Use `--cores N` (1 to 4) to run N cores. If any core executes `mode halt`, every core stops and the emulator prints core 0's `r1`.
 
@@ -45,6 +53,16 @@ SD images are raw binary byte streams; byte 0 maps to SD block 0 byte 0
 Use `--headless` to run the VGA device without opening a window. Frames still
 advance at 60 Hz of wall-clock time, so the guest sees the same VGA status,
 frame counter, and vblank interrupts as with `--vga`.
+
+Unrestricted free runs with either display also drive the PIT from the host's
+monotonic clock. A reload of `n` gives a period of `n * 10 ns`. A write during
+a period supplies the reload for the next deadline, and zero stops the timer.
+When a check misses a full period, the PIT raises one interrupt and starts a
+new period from that check. Other runs count core-0 ticks for the PIT.
+In these interactive runs, a core in `mode sleep` can block on the host
+until an interrupt or shutdown wakes it. Core 0 also wakes for the PIT
+deadline and device events, and keeps ticking while SD DMA or tick-driven
+audio needs service.
 
 - `--input-script <file>` injects keyboard and mouse events at fixed frame
   numbers, through the same paths the window uses. One event per line, `#`

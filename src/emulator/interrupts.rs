@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::WakeCores;
 use crate::memory::{AUDIO_INTERRUPT_BIT, SD2_INTERRUPT_BIT, SD_INTERRUPT_BIT, VGA_INTERRUPT_BIT};
 
 // Interrupt lines owned by the CPU side (docs/ISA.md "Interrupts").
@@ -89,11 +90,17 @@ pub(super) struct InterruptController {
     input_bits: [u32; INPUT_SOURCES],
     pending: Vec<CacheLine<AtomicU32>>,
     routes: Mutex<RouteState>,
+    wakes: Option<Arc<WakeCores>>,
 }
 
 impl InterruptController {
     // Create a controller with no pending sources.
     pub(super) fn new(cores: usize, use_uart_rx: bool) -> Arc<InterruptController> {
+        Self::with_wakes(cores, use_uart_rx, None)
+    }
+
+    // Attach optional sleeping-core wakeups before any interrupt is published.
+    pub(super) fn with_wakes(cores: usize, use_uart_rx: bool, wakes: Option<Arc<WakeCores>>) -> Arc<Self> {
         Arc::new(InterruptController {
             cores,
             input_bits: [
@@ -105,12 +112,16 @@ impl InterruptController {
                 next_device: [0; ROUTED_DEVICE_BITS.len()],
                 inputs: [InputRoute { next: 0, inflight: None }; INPUT_SOURCES],
             }),
+            wakes,
         })
     }
 
     // Publish pending bits for a core without losing concurrent updates.
     fn set_pending_bits(&self, core: usize, bits: u32) {
         self.pending[core].0.fetch_or(bits, Ordering::SeqCst);
+        if let Some(wakes) = &self.wakes {
+            wakes.notify(core);
+        }
     }
 
     // Pending bits for a core, without consuming them.
@@ -147,10 +158,6 @@ impl InterruptController {
     // while its queue is non-empty and no core already owns an
     // unacknowledged interrupt for that line.
     pub(super) fn dispatch_input(&self, keyboard_queued: bool, mouse_queued: bool) {
-        // Every core calls this every tick; skip the lock in the common case.
-        if !keyboard_queued && !mouse_queued {
-            return;
-        }
         let queued = [keyboard_queued, mouse_queued];
         let mut routes = self.routes.lock().unwrap();
         for source in [KEYBOARD_INPUT, MOUSE_INPUT] {

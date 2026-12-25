@@ -10,7 +10,9 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU16, Ordering},
     },
+    time::{Duration, Instant},
 };
+use winit::{dpi::LogicalPosition, window::CursorGrabMode};
 
 use crate::memory::*;
 use crate::mouse::{MOUSE_BUTTON_LEFT, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT};
@@ -19,6 +21,21 @@ use crate::mouse::{MOUSE_BUTTON_LEFT, MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT};
 const DISPLAY_SCALE: u32 = 2;
 const WINDOW_WIDTH: u32 = FRAME_WIDTH * DISPLAY_SCALE;
 const WINDOW_HEIGHT: u32 = FRAME_HEIGHT * DISPLAY_SCALE;
+const WINDOW_TITLE: &str = "Dioptase";
+// The title while the pointer is captured says how to get it back.
+const CAPTURED_WINDOW_TITLE: &str = "Dioptase (F10 frees the mouse)";
+
+// Pointer capture (see `CaptureTracker`). A captured pointer is warped back
+// to the centre once it is within this fraction of the window's size of an
+// edge. One host motion event would have to cross the margin to escape.
+const CAPTURE_MARGIN_FRACTION: f64 = 0.25;
+// A warp the host never carries out (as on some remote desktops) shows as
+// motion that keeps arriving near the old position. After this long,
+// capture is given up.
+const CAPTURE_WARP_TIMEOUT: Duration = Duration::from_secs(1);
+// Logical pixels within which the pointer counts as already at a warp's
+// target; covers the rounding of the target to physical pixels.
+const WARP_SETTLED_DISTANCE: f64 = 2.0;
 
 // Guest-visible PS/2 keycode contract:
 // - bit 8 is the release flag
@@ -402,9 +419,15 @@ impl GuestMouseMapper {
     // Convert an absolute host cursor position into guest-pixel motion.
     fn cursor(&mut self, pos: [f64; 2]) -> Option<GuestMouseEvent> {
         let last = self.last_cursor.replace(pos)?;
+        self.motion([pos[0] - last[0], pos[1] - last[1]])
+    }
+
+    // Convert motion in host window coordinates into guest-pixel motion,
+    // carrying fractions of a guest pixel over to the next call.
+    fn motion(&mut self, delta: [f64; 2]) -> Option<GuestMouseEvent> {
         let mut whole = [0i32; 2];
         for axis in 0..2 {
-            let motion = (pos[axis] - last[axis]) / DISPLAY_SCALE as f64 + self.motion_remainder[axis];
+            let motion = delta[axis] / DISPLAY_SCALE as f64 + self.motion_remainder[axis];
             whole[axis] = motion.trunc() as i32;
             self.motion_remainder[axis] = motion - whole[axis] as f64;
         }
@@ -442,6 +465,101 @@ impl GuestMouseMapper {
         }
         self.buttons = 0;
         Some(GuestMouseEvent { buttons: 0, dx: 0, dy: 0, wheel: 0 })
+    }
+}
+
+// Where a captured pointer was sent back to, and when.
+#[derive(Clone, Copy, Debug)]
+struct PendingWarp {
+    target: [f64; 2],
+    since: Instant,
+}
+
+// What one host cursor position means while the pointer is captured.
+#[derive(Debug, PartialEq)]
+enum CaptureStep {
+    // Motion in host window coordinates, and where to warp the pointer if it
+    // has strayed into the outer margin.
+    Moved { delta: [f64; 2], warp_to: Option<[f64; 2]> },
+    // The host has not carried out a warp for CAPTURE_WARP_TIMEOUT.
+    WarpIgnored { target: [f64; 2] },
+}
+
+// Squared distance between two window positions.
+fn distance_squared(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+}
+
+// Turns absolute host cursor positions into motion while the pointer is
+// captured (`--capture-mouse`, F10). The pointer stays hidden inside the
+// window and is warped back to the centre whenever it enters the outer
+// margin, so it never stops at an edge.
+//
+// Motion events already queued when a warp is requested still carry
+// positions from before it, later ones are relative to the centre, and some
+// hosts report the warp itself as a motion event (X11, Windows) while others
+// do not (macOS). Each event is therefore measured from whichever origin it
+// lies closer to: the last position, or the target of the warp in flight.
+// The first event closer to the target ends the warp. The two origins are at
+// least a quarter of the window apart, far more than one event moves.
+struct CaptureTracker {
+    last: Option<[f64; 2]>,
+    warp: Option<PendingWarp>,
+}
+
+impl CaptureTracker {
+    // Start measuring from `last`, the most recent position seen before the
+    // capture began, if any.
+    fn new(last: Option<[f64; 2]>) -> Self {
+        Self { last, warp: None }
+    }
+
+    // Record a warp the window has just asked the host for.
+    fn warp_requested(&mut self, target: [f64; 2], now: Instant) {
+        self.warp = Some(PendingWarp { target, since: now });
+        self.settle();
+    }
+
+    // A warp to where the pointer already is may produce no event at all and
+    // cannot be told apart from staying put, so it counts as done.
+    fn settle(&mut self) {
+        if let (Some(warp), Some(last)) = (self.warp, self.last) {
+            if distance_squared(last, warp.target) < WARP_SETTLED_DISTANCE.powi(2) {
+                self.warp = None;
+            }
+        }
+    }
+
+    // Measure the motion to host cursor position `pos` in a window of logical
+    // size `size`.
+    fn cursor(&mut self, pos: [f64; 2], size: [f64; 2], now: Instant) -> CaptureStep {
+        let delta = match self.last.replace(pos) {
+            // The first position only becomes the origin.
+            None => [0.0; 2],
+            Some(last) => {
+                let mut origin = last;
+                if let Some(warp) = self.warp {
+                    if distance_squared(pos, warp.target) < distance_squared(pos, last) {
+                        origin = warp.target;
+                        self.warp = None;
+                    } else if now.duration_since(warp.since) >= CAPTURE_WARP_TIMEOUT {
+                        return CaptureStep::WarpIgnored { target: warp.target };
+                    }
+                }
+                [pos[0] - origin[0], pos[1] - origin[1]]
+            }
+        };
+        self.settle();
+        let in_margin = (0..2).any(|axis| {
+            let inner = size[axis] * CAPTURE_MARGIN_FRACTION;
+            pos[axis] < inner || pos[axis] > size[axis] - inner
+        });
+        let warp_to = (in_margin && self.warp.is_none()).then(|| {
+            let centre = [size[0] / 2.0, size[1] / 2.0];
+            self.warp_requested(centre, now);
+            centre
+        });
+        CaptureStep::Moved { delta, warp_to }
     }
 }
 
@@ -497,13 +615,21 @@ pub struct Graphics {
     keyboard_mapper: GuestKeyboardMapper,
     ps2_debug: bool,
     mouse_mapper: GuestMouseMapper,
+    // Pointer capture: whether the user wants it (F10, `--capture-mouse`),
+    // the tracker while it is actually on, and whether the host has shown it
+    // cannot do it. It is only on while the window has focus.
+    capture_wanted: bool,
+    capture: Option<CaptureTracker>,
+    capture_unavailable: bool,
+    focused: bool,
 }
 
 impl Graphics {
-    // Open the host window for `memory`'s VGA device.
-    pub fn new(memory: Arc<Memory>) -> Graphics {
+    // Open the host window for `memory`'s VGA device. With `capture_mouse`
+    // the pointer is captured as soon as the window gets focus.
+    pub fn new(memory: Arc<Memory>, capture_mouse: bool) -> Graphics {
         let mut window: PistonWindow =
-            WindowSettings::new("Dioptase", [WINDOW_WIDTH, WINDOW_HEIGHT])
+            WindowSettings::new(WINDOW_TITLE, [WINDOW_WIDTH, WINDOW_HEIGHT])
                 .exit_on_esc(true)
                 .build()
                 .unwrap();
@@ -528,6 +654,10 @@ impl Graphics {
             keyboard_mapper: GuestKeyboardMapper::new(),
             ps2_debug: std::env::var_os("PS2_DEBUG").is_some(),
             mouse_mapper: GuestMouseMapper::new(),
+            capture_wanted: capture_mouse,
+            capture: None,
+            capture_unavailable: false,
+            focused: false,
         }
     }
 
@@ -562,6 +692,16 @@ impl Graphics {
                     if self.ps2_debug {
                         eprintln!("ps2 host button: key={key:?} state={state:?} scancode={scancode:?}");
                     }
+                    // F10 belongs to the host and never reaches the guest.
+                    // A key event also proves the window has focus.
+                    if key == Key::F10 {
+                        if state == ButtonState::Press {
+                            self.focused = true;
+                            self.capture_wanted = !self.capture_wanted;
+                            self.update_capture();
+                        }
+                        continue;
+                    }
                     let event_code = self.keyboard_mapper.translate_button(key, state, scancode);
                     self.deliver_key(event_code);
                 }
@@ -580,15 +720,31 @@ impl Graphics {
                     self.deliver_mouse(event);
                 }
                 Event::Input(Input::Move(Motion::MouseCursor(pos)), _) => {
-                    let event = self.mouse_mapper.cursor(pos);
+                    let event = if self.capture.is_some() {
+                        self.captured_cursor(pos)
+                    } else {
+                        self.mouse_mapper.cursor(pos)
+                    };
                     self.deliver_mouse(event);
                 }
                 Event::Input(Input::Move(Motion::MouseScroll(delta)), _) => {
                     let event = self.mouse_mapper.scroll(delta);
                     self.deliver_mouse(event);
                 }
-                Event::Input(Input::Cursor(false), _) => self.mouse_mapper.cursor_left(),
-                Event::Input(Input::Focus(false), _) => {
+                Event::Input(Input::Cursor(false), _) => {
+                    self.mouse_mapper.cursor_left();
+                    // A captured pointer should not get out; if it does, it
+                    // starts afresh like a free one.
+                    if let Some(capture) = &mut self.capture {
+                        *capture = CaptureTracker::new(None);
+                    }
+                }
+                Event::Input(Input::Focus(focused), _) => {
+                    self.focused = focused;
+                    self.update_capture();
+                    if focused {
+                        continue;
+                    }
                     self.keyboard_mapper.clear();
                     let event = self.mouse_mapper.focus_lost();
                     self.deliver_mouse(event);
@@ -596,6 +752,93 @@ impl Graphics {
                 _ => {}
             }
         }
+    }
+
+    // Turn capture on or off so that it is on exactly when it is wanted, the
+    // window has focus, and the host has not shown it cannot capture.
+    fn update_capture(&mut self) {
+        let on = self.capture_wanted && self.focused && !self.capture_unavailable;
+        if on == self.capture.is_some() {
+            return;
+        }
+        if on {
+            let size = self.window.size();
+            let centre = [size.width / 2.0, size.height / 2.0];
+            // The warp comes first so that the grab does not move the pointer
+            // to the window's edge, and it shows at once whether this host
+            // lets a program move the pointer at all (Wayland does not).
+            if !self.warp_pointer(centre) {
+                return;
+            }
+            let host = &self.window.window.window;
+            // Confining only keeps a fast flick from leaving the window before
+            // the next warp; capture works without it, and winit 0.28 offers
+            // no confined mode on macOS, so a refusal is not an error.
+            let _ = host.set_cursor_grab(CursorGrabMode::Confined);
+            host.set_cursor_visible(false);
+            let mut tracker = CaptureTracker::new(self.mouse_mapper.last_cursor);
+            tracker.warp_requested(centre, Instant::now());
+            self.capture = Some(tracker);
+            self.window.set_title(CAPTURED_WINDOW_TITLE.to_string());
+        } else {
+            let host = &self.window.window.window;
+            let _ = host.set_cursor_grab(CursorGrabMode::None);
+            host.set_cursor_visible(true);
+            self.capture = None;
+            // Free motion starts afresh rather than from where capture began.
+            self.mouse_mapper.cursor_left();
+            self.window.set_title(WINDOW_TITLE.to_string());
+        }
+    }
+
+    // Measure a host cursor position while the pointer is captured, warping
+    // the pointer back to the centre when the tracker asks for it.
+    fn captured_cursor(&mut self, pos: [f64; 2]) -> Option<GuestMouseEvent> {
+        let size = self.window.size();
+        let tracker = self.capture.as_mut()?;
+        match tracker.cursor(pos, [size.width, size.height], Instant::now()) {
+            CaptureStep::Moved { delta, warp_to } => {
+                if let Some(target) = warp_to {
+                    self.warp_pointer(target);
+                }
+                self.mouse_mapper.motion(delta)
+            }
+            CaptureStep::WarpIgnored { target } => {
+                self.give_up_capture(&format!(
+                    "the host did not move the pointer to ({}, {}) within {} ms",
+                    target[0],
+                    target[1],
+                    CAPTURE_WARP_TIMEOUT.as_millis()
+                ));
+                None
+            }
+        }
+    }
+
+    // Move the pointer to `target` in logical window coordinates. If the host
+    // refuses, capture is given up and this returns false.
+    fn warp_pointer(&mut self, target: [f64; 2]) -> bool {
+        let host = &self.window.window.window;
+        match host.set_cursor_position(LogicalPosition::new(target[0], target[1])) {
+            Ok(()) => true,
+            Err(err) => {
+                self.give_up_capture(&format!(
+                    "the host refused to move the pointer to ({}, {}): {err}",
+                    target[0], target[1]
+                ));
+                false
+            }
+        }
+    }
+
+    // Report once that this host cannot capture the pointer and go back to
+    // window-relative motion for the rest of the run.
+    fn give_up_capture(&mut self, reason: &str) {
+        eprintln!(
+            "graphics: pointer capture failed: {reason}; the mouse stays free and its motion stops at the window's edge"
+        );
+        self.capture_unavailable = true;
+        self.update_capture();
     }
 
     // Queue a translated key event for the guest.
@@ -907,6 +1150,92 @@ mod tests {
         assert_eq!(mapper.scroll([0.0, -0.5]), None);
         assert_eq!(mapper.scroll([0.0, -0.5]), Some(GuestMouseEvent { buttons: 0, dx: 0, dy: 0, wheel: 1 }));
         assert_eq!(mapper.scroll([3.0, 0.0]), None);
+    }
+
+    // Captured motion goes through the same scaling as free motion: same
+    // sign, divided by DISPLAY_SCALE, fractions carried over.
+    #[test]
+    fn captured_motion_keeps_units_sign_and_remainder() {
+        let mut mapper = GuestMouseMapper::new();
+        let scale = DISPLAY_SCALE as f64;
+        assert_eq!(mapper.motion([0.5 * scale, -0.5 * scale]), None);
+        assert_eq!(
+            mapper.motion([3.5 * scale, -1.5 * scale]),
+            Some(GuestMouseEvent { buttons: 0, dx: 4, dy: -2, wheel: 0 })
+        );
+    }
+
+    // Shorthand for a capture step without a warp.
+    fn moved(dx: f64, dy: f64) -> CaptureStep {
+        CaptureStep::Moved { delta: [dx, dy], warp_to: None }
+    }
+
+    // A warp is requested once the pointer enters the margin. Events queued
+    // before it count from the last position, the host's report of the warp
+    // counts as no motion, and later events count from the centre: the sum is
+    // exactly what the hand moved.
+    #[test]
+    fn capture_counts_queued_events_and_warp_report_once() {
+        let size = [1280.0, 960.0];
+        let now = Instant::now();
+        let mut tracker = CaptureTracker::new(Some([640.0, 480.0]));
+        assert_eq!(tracker.cursor([700.0, 480.0], size, now), moved(60.0, 0.0));
+        assert_eq!(
+            tracker.cursor([1000.0, 470.0], size, now),
+            CaptureStep::Moved { delta: [300.0, -10.0], warp_to: Some([640.0, 480.0]) }
+        );
+        assert_eq!(tracker.cursor([1010.0, 470.0], size, now), moved(10.0, 0.0));
+        assert_eq!(tracker.cursor([640.0, 480.0], size, now), moved(0.0, 0.0));
+        assert_eq!(tracker.cursor([650.0, 485.0], size, now), moved(10.0, 5.0));
+    }
+
+    // Hosts that do not report the warp (macOS): the first event near the
+    // centre ends the warp and counts from the centre.
+    #[test]
+    fn capture_without_warp_report_counts_from_centre() {
+        let size = [1280.0, 960.0];
+        let now = Instant::now();
+        let mut tracker = CaptureTracker::new(Some([300.0, 480.0]));
+        assert_eq!(
+            tracker.cursor([290.0, 480.0], size, now),
+            CaptureStep::Moved { delta: [-10.0, 0.0], warp_to: Some([640.0, 480.0]) }
+        );
+        assert_eq!(tracker.cursor([625.0, 480.0], size, now), moved(-15.0, 0.0));
+        assert_eq!(tracker.cursor([620.0, 480.0], size, now), moved(-5.0, 0.0));
+    }
+
+    // A host that silently ignores warps keeps reporting positions near the
+    // margin; that is tolerated for CAPTURE_WARP_TIMEOUT, then reported.
+    #[test]
+    fn capture_reports_warp_the_host_ignores() {
+        let size = [1280.0, 960.0];
+        let now = Instant::now();
+        let mut tracker = CaptureTracker::new(Some([1000.0, 480.0]));
+        tracker.warp_requested([640.0, 480.0], now);
+        let early = now + CAPTURE_WARP_TIMEOUT / 2;
+        assert_eq!(tracker.cursor([1010.0, 480.0], size, early), moved(10.0, 0.0));
+        assert_eq!(
+            tracker.cursor([1020.0, 480.0], size, now + CAPTURE_WARP_TIMEOUT),
+            CaptureStep::WarpIgnored { target: [640.0, 480.0] }
+        );
+    }
+
+    // Capture that starts with no known position, or with the pointer
+    // already at the centre, neither jumps nor waits for a warp report that
+    // may never come.
+    #[test]
+    fn capture_start_neither_jumps_nor_waits() {
+        let size = [1280.0, 960.0];
+        let now = Instant::now();
+        let mut tracker = CaptureTracker::new(None);
+        tracker.warp_requested([640.0, 480.0], now);
+        assert_eq!(tracker.cursor([641.0, 480.0], size, now), moved(0.0, 0.0));
+        let later = now + 2 * CAPTURE_WARP_TIMEOUT;
+        assert_eq!(tracker.cursor([645.0, 478.0], size, later), moved(4.0, -2.0));
+
+        let mut tracker = CaptureTracker::new(Some([640.0, 480.0]));
+        tracker.warp_requested([640.0, 480.0], now);
+        assert_eq!(tracker.cursor([650.0, 480.0], size, later), moved(10.0, 0.0));
     }
 
     // Losing focus can swallow the release, so held buttons are released.

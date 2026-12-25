@@ -24,6 +24,8 @@ Use the `--uart` flag to route keyboard input to the `UART_RX` address instead o
 
 With `--vga`, host mouse motion, left/right/middle buttons, and the scroll wheel are delivered to the guest through the PS/2 mouse stream at `0x7FE5808` (interrupt line 8, IVT `0xF8`); see `docs/mem_map.md`. The mouse is unaffected by `--uart`. Set `PS2_DEBUG=1` to trace host keyboard and mouse events.
 
+Without capture, mouse motion is measured from the pointer's position in the window, so it stops at the window's edge. Press F10 in the window to capture the pointer, and F10 again to free it; `--capture-mouse` (with `--vga`) starts with it captured. While captured, the pointer is hidden and kept inside the window, the guest gets the mouse's motion in the same units without any edge, and the title reads "Dioptase (F10 frees the mouse)". Capture pauses while the window does not have focus and resumes, without a jump, when it gets focus back. F10 belongs to the emulator and never reaches the guest (`f10` in an `--input-script` still does). Capture works by moving the pointer back to the middle of the window. Where the host does not allow that (Wayland, which includes WSLg, and some remote desktops), the emulator says so once on stderr and the mouse stays as it is without capture. Under WSLg, `WINIT_UNIX_BACKEND=x11` opens the window through Xwayland instead, which may allow capture (untested).
+
 Use the `--debug` flag to start an interactive debugger (label breakpoints require `.debug` files built with assembler `--debug`)
 
 Use `--sched` to change the scheduling of when cores run. Options are `free`, `rr` (round robin), and `random`.

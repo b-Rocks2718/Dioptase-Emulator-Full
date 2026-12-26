@@ -38,6 +38,12 @@ and tick-driven audio at their tick boundaries.
 Round-robin and random scheduling, a nonzero clock divider, cycle budgets,
 interrupt tracing, profiling, and the debugger use single-tick execution.
 
+Each core caches successful page translations separately for instruction
+fetches, loads and stores. The user and kernel caches each track one PID.
+A TLB refill invalidates the written page and any evicted page in both
+modes. Every fetch still reads the shared atomic word, so code written by
+a core or by SD DMA needs no explicit cache maintenance.
+
 Use `--cores N` (1 to 4) to run N cores. If any core executes `mode halt`, every core stops and the emulator prints core 0's `r1`.
 
 Use `--max-cycles N` to stop after N ticks per core. A run stopped this way prints no result and exits with `did not terminate`, for any core count.
@@ -108,7 +114,14 @@ To measure while a user program runs, e.g. an OS test whose `/sbin/init` does th
 
 With more than one core, the report also lists each core's top functions, so busy-waiting on an idle core is visible.
 
-Under the per-core table, the report counts TLB misses with no matching entry and how many of them would have hit if `tlbc` had never run, judged by a shadow TLB of the same size and replacement order that sees every fill and `tlbi` but ignores clears. That second number is the miss traffic caused by TLB flushes, such as a flush on every context switch.
+Under the per-core table, the report counts TLB misses with no matching
+entry and estimates how many came from clears. A 16-entry shadow TLB sees
+every fill and `tlbi` but ignores `tlbc`. The profiler counts a miss as
+caused by a clear if the shadow still holds the key. The shadow evicts
+the oldest entry overall. The actual TLB prefers the oldest entry of the
+incoming class (private or global), so the estimate can differ when both
+classes are in use. An atomic whose read and write mappings lead to different
+physical pages is counted as a miss as well.
 
 The report ends with the user instructions that entered the kernel, per entry point: for a TLB miss, the load or store whose address missed (or the first instruction on a new code page); for a syscall, the `trap`. Mapping those PCs to the program's labels (assemble it with `basm -g` and look them up in its `#label` lines) shows which loop's access pattern overflows the 16-entry TLB.
 

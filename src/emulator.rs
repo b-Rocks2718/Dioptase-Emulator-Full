@@ -903,7 +903,8 @@ impl Emulator {
 
     // Execute an ALU instruction with rC or an immediate as operand two.
     // Reserved immediate encodings leave registers, flags and PC untouched.
-    #[inline]
+    // Inline both forms so a burst can keep the register file and PC at hand.
+    #[inline(always)]
     fn try_alu_instr<const IMM: bool, const USER: bool>(&mut self, instr: u32) -> Option<()> {
         let r_a = field_a(instr);
         let lhs = self.get_reg_mode::<USER>(field_b(instr));
@@ -931,7 +932,11 @@ impl Emulator {
     // Decode the effective address, load bit, and any deferred base register
     // update. A fault leaves the base unchanged, including pre-increment.
     #[inline]
-    fn memory_operands(&self, instr: u32, mode: AddrMode) -> (u32, bool, Option<(u32, u32)>) {
+    fn memory_operands<const USER: bool>(
+        &self,
+        instr: u32,
+        mode: AddrMode,
+    ) -> (u32, bool, Option<(u32, u32)>) {
         match mode {
             AddrMode::Absolute => {
                 // op | rA | rB | load | y(2) | z(2) | imm12; imm is shifted by z.
@@ -940,7 +945,7 @@ impl Emulator {
                 let r_b = field_b(instr);
                 let y = (instr >> 14) & 3;
                 let imm = alu::sign_extend(instr & 0xFFF, 12) << ((instr >> 12) & 3);
-                let base = self.get_reg(r_b);
+                let base = self.get_reg_mode::<USER>(r_b);
                 let offset_addr = base.wrapping_add(imm);
                 let addr = if y == 2 { base } else { offset_addr };
                 let writeback = matches!(y, 1 | 2).then_some((r_b, offset_addr));
@@ -949,7 +954,7 @@ impl Emulator {
             AddrMode::Relative => {
                 let imm = alu::sign_extend(instr & 0xFFFF, 16);
                 let addr = self
-                    .get_reg(field_b(instr))
+                    .get_reg_mode::<USER>(field_b(instr))
                     .wrapping_add(imm)
                     .wrapping_add(self.pc)
                     .wrapping_add(4);
@@ -966,7 +971,7 @@ impl Emulator {
     // Load/store with absolute, PC-relative, or immediate addressing.
     fn mem_instr(&mut self, instr: u32, width: Width, mode: AddrMode) {
         let r_a = field_a(instr);
-        let (addr, is_load, writeback) = self.memory_operands(instr, mode);
+        let (addr, is_load, writeback) = self.memory_operands::<false>(instr, mode);
         let ok = if is_load {
             match self.load(addr, width) {
                 Some(value) => {

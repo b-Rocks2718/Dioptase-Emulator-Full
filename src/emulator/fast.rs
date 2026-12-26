@@ -4,8 +4,8 @@
 // A burst holds timing writes back and skips only ticks with no device work.
 //
 // Caches hold successful translations of plain-storage pages, separately for
-// each access permission. Before use, compare PID, mode and TLB revision so
-// a stale translation cannot survive a mode switch, a TLB write or eviction.
+// each access permission and mode. A refill invalidates the affected virtual
+// pages in both modes before either can use a cached translation.
 // Instructions and data are always loaded from SeqCst atomic storage. In
 // particular, writing code never needs explicit cache maintenance.
 
@@ -14,14 +14,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::isa::{PAGE_OFFSET, WORDS_PER_PAGE};
+use crate::isa::{
+    OPC_MEM_BYTE_ABS, OPC_MEM_BYTE_REL, OPC_MEM_HALF_ABS, OPC_MEM_HALF_IMM, OPC_MEM_HALF_REL,
+    OPC_MEM_WORD_IMM, OPC_MEM_WORD_REL, PAGE_OFFSET, WORDS_PER_PAGE,
+};
 
 // Bound host stop and interrupt polling latency when nothing else ends a burst.
 const BURST_TICKS: u32 = 512;
 // Separate direct-mapped caches avoid conflicts between load and store streams.
-const DATA_CACHE_PAGES: usize = 8;
+const DATA_CACHE_PAGES: usize = 32;
 // Direct-mapped as well: a loop that calls functions uses several pages.
-const CODE_CACHE_PAGES: usize = 8;
+const CODE_CACHE_PAGES: usize = 16;
 const PC_PAGE_TAG: u32 = !PAGE_OFFSET | (INSTRUCTION_BYTES - 1);
 
 // The PIT is driven by a 100 MHz clock (docs/mem_map.md).
@@ -76,14 +79,6 @@ struct Page<'memory> {
     words: &'memory [AtomicU32; WORDS_PER_PAGE],
 }
 
-// The core-local state on which a cached translation depends.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct TranslationContext {
-    pid: u32,
-    kernel: bool,
-    tlb_revision: u32,
-}
-
 impl Page<'_> {
     // The caller has matched the virtual page tag. Narrow accesses share the
     // containing word with their neighbours.
@@ -93,13 +88,40 @@ impl Page<'_> {
     }
 }
 
-// Per-run caches borrow the shared Memory for the lifetime of the core loop.
-struct FastCore<'memory> {
-    memory: &'memory Memory,
-    context: Option<TranslationContext>,
+// One PID's translations in one mode. A handler can use its own cache
+// without disturbing the user pages it is about to return to.
+#[derive(Default)]
+struct Translations<'memory> {
+    pid: u32,
     code: [Option<Page<'memory>>; CODE_CACHE_PAGES],
     reads: [Option<Page<'memory>>; DATA_CACHE_PAGES],
     writes: [Option<Page<'memory>>; DATA_CACHE_PAGES],
+}
+
+impl Translations<'_> {
+    // A private mapping can override a global one for just one permission.
+    // Recheck all three, even when the physical page itself did not change.
+    fn invalidate(&mut self, vpn: u32) {
+        let data = vpn as usize % DATA_CACHE_PAGES;
+        let code = vpn as usize % CODE_CACHE_PAGES;
+        for slot in [
+            &mut self.code[code],
+            &mut self.reads[data],
+            &mut self.writes[data],
+        ] {
+            if slot.is_some_and(|page| page.base == vpn * crate::isa::PAGE_BYTES as u32) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+// Per-run caches borrow the shared Memory for the lifetime of the core loop.
+struct FastCore<'memory> {
+    memory: &'memory Memory,
+    revision: u32,
+    user: Translations<'memory>,
+    kernel: Translations<'memory>,
     pit: Option<RealTimePit>,
 }
 
@@ -108,22 +130,41 @@ impl<'memory> FastCore<'memory> {
     fn new(memory: &'memory Memory) -> Self {
         Self {
             memory,
-            context: None,
-            code: [None; CODE_CACHE_PAGES],
-            reads: [None; DATA_CACHE_PAGES],
-            writes: [None; DATA_CACHE_PAGES],
+            revision: 0,
+            user: Translations::default(),
+            kernel: Translations::default(),
             pit: None,
         }
     }
 
-    // Drop cached permissions after a translation change. Ordinary control
-    // register reads, EOI, and kernel-to-kernel handler entry can reuse them.
-    fn refresh_context(&mut self, context: TranslationContext) {
-        if self.context != Some(context) {
-            self.context = Some(context);
-            self.code.fill(None);
-            self.reads.fill(None);
-            self.writes.fill(None);
+    // Check both banks after at most one reference instruction, including
+    // while the clock is divided. Even a wrapping revision then differs.
+    fn refresh_context(&mut self, cpu: &Emulator) {
+        if self.revision != cpu.tlb.revision() {
+            if let Some((vpn, evicted)) = cpu.tlb.changed_since(self.revision) {
+                for cache in [&mut self.user, &mut self.kernel] {
+                    cache.invalidate(vpn);
+                    if let Some(old) = evicted {
+                        cache.invalidate(old);
+                    }
+                }
+            } else {
+                self.user = Translations::default();
+                self.kernel = Translations::default();
+            }
+            self.revision = cpu.tlb.revision();
+        }
+        let cache = if cpu.get_kmode() {
+            &mut self.kernel
+        } else {
+            &mut self.user
+        };
+        let pid = cpu.cregfile[CREG_PID];
+        if cache.pid != pid {
+            *cache = Translations {
+                pid,
+                ..Translations::default()
+            };
         }
     }
 
@@ -159,25 +200,40 @@ impl<'memory> FastCore<'memory> {
             return None;
         }
         let slot = (base as usize / crate::isa::PAGE_BYTES) % CODE_CACHE_PAGES;
-        if let Some(page) = self.code[slot]
+        let cache = if cpu.get_kmode() {
+            &mut self.kernel
+        } else {
+            &mut self.user
+        };
+        if let Some(page) = cache.code[slot]
             && page.base == base
         {
             return Some(page);
         }
         let page = Self::lookup(self.memory, cpu, base, Access::Execute)?;
-        self.code[slot] = Some(page);
+        cache.code[slot] = Some(page);
         Some(page)
     }
 
     // Reuse a translation only for the same virtual page and access kind.
     #[inline]
-    fn data_page(&mut self, cpu: &Emulator, addr: u32, is_load: bool) -> Option<Page<'memory>> {
+    fn data_page<const USER: bool>(
+        &mut self,
+        cpu: &Emulator,
+        addr: u32,
+        is_load: bool,
+    ) -> Option<Page<'memory>> {
         let base = addr & !PAGE_OFFSET;
         let slot = (addr as usize / crate::isa::PAGE_BYTES) % DATA_CACHE_PAGES;
-        let cache = if is_load {
-            &mut self.reads
+        let bank = if USER {
+            &mut self.user
         } else {
-            &mut self.writes
+            &mut self.kernel
+        };
+        let cache = if is_load {
+            &mut bank.reads
+        } else {
+            &mut bank.writes
         };
         if let Some(page) = cache[slot]
             && page.base == base
@@ -192,20 +248,20 @@ impl<'memory> FastCore<'memory> {
 
     // Execute an aligned plain-storage load or store. The reference issues
     // unaligned accesses with their diagnostics, and handles MMIO and faults.
-    #[inline]
-    fn try_memory(
+    #[inline(always)]
+    fn try_memory<const USER: bool>(
         &mut self,
         cpu: &mut Emulator,
         instr: u32,
         width: Width,
         mode: AddrMode,
     ) -> Option<()> {
-        let (addr, is_load, writeback) = cpu.memory_operands(instr, mode);
+        let (addr, is_load, writeback) = cpu.memory_operands::<USER>(instr, mode);
         let size = width.bytes();
         if addr & (size - 1) != 0 {
             return None;
         }
-        let page = self.data_page(cpu, addr, is_load)?;
+        let page = self.data_page::<USER>(cpu, addr, is_load)?;
         let word = page.word(addr);
         let reg = field_a(instr);
         let shift = (addr % INSTRUCTION_BYTES) * u8::BITS;
@@ -215,18 +271,18 @@ impl<'memory> FastCore<'memory> {
             Width::Word => u32::MAX,
         };
         if is_load {
-            cpu.write_reg(reg, (word.load(SeqCst) >> shift) & mask);
+            cpu.write_reg_mode::<USER>(reg, (word.load(SeqCst) >> shift) & mask);
         } else if width == Width::Word {
-            word.store(cpu.get_reg(reg), SeqCst);
+            word.store(cpu.get_reg_mode::<USER>(reg), SeqCst);
         } else {
-            let value = (cpu.get_reg(reg) & mask) << shift;
+            let value = (cpu.get_reg_mode::<USER>(reg) & mask) << shift;
             let mask = mask << shift;
             // Merge with the latest word so a concurrent narrow store to an
             // adjacent byte or halfword cannot be lost.
             let _ = word.try_update(SeqCst, SeqCst, |old| Some((old & !mask) | value));
         }
         if let Some((reg, value)) = writeback {
-            cpu.write_reg(reg, value);
+            cpu.write_reg_mode::<USER>(reg, value);
         }
         cpu.advance();
         Some(())
@@ -234,6 +290,8 @@ impl<'memory> FastCore<'memory> {
 
     // Issue ordinary instructions from one translated code page. None of the
     // cases that end the burst have made any architectural changes yet.
+    // PSR cannot change here. USER selects both the translation bank and
+    // the register rules (ordinary r31 in user mode, KSP in kernel mode).
     fn run_page<const USER: bool>(
         &mut self,
         cpu: &mut Emulator,
@@ -253,20 +311,32 @@ impl<'memory> FastCore<'memory> {
                 OPC_ALU => cpu.try_alu_instr::<false, USER>(instr),
                 OPC_ALU_IMM => cpu.try_alu_instr::<true, USER>(instr),
                 OPC_LUI => {
-                    cpu.write_reg(field_a(instr), instr << 10);
+                    cpu.write_reg_mode::<USER>(field_a(instr), instr << 10);
                     cpu.advance();
                     Some(())
                 }
-                OPC_MEM_WORD_ABS..=OPC_MEM_BYTE_IMM => {
+                // Specialize the frequent absolute accesses by width. Share
+                // one decoder for the less frequent PC-relative forms.
+                OPC_MEM_WORD_ABS => {
+                    self.try_memory::<USER>(cpu, instr, Width::Word, AddrMode::Absolute)
+                }
+                OPC_MEM_HALF_ABS => {
+                    self.try_memory::<USER>(cpu, instr, Width::Half, AddrMode::Absolute)
+                }
+                OPC_MEM_BYTE_ABS => {
+                    self.try_memory::<USER>(cpu, instr, Width::Byte, AddrMode::Absolute)
+                }
+                OPC_MEM_WORD_REL | OPC_MEM_WORD_IMM | OPC_MEM_HALF_REL | OPC_MEM_HALF_IMM
+                | OPC_MEM_BYTE_REL | OPC_MEM_BYTE_IMM => {
                     let group = (opcode - OPC_MEM_WORD_ABS) as usize;
-                    self.try_memory(cpu, instr, WIDTHS[group / 3], MODES[group % 3])
+                    self.try_memory::<USER>(cpu, instr, WIDTHS[group / 3], MODES[group % 3])
                 }
                 OPC_BRANCH_IMM => cpu.try_branch_imm(instr),
                 OPC_BRANCH_ABS_REG => cpu.try_branch_reg::<false>(instr),
                 OPC_BRANCH_REL_REG => cpu.try_branch_reg::<true>(instr),
                 OPC_ADPC => {
                     let offset = alu::sign_extend(instr, 22);
-                    cpu.write_reg(
+                    cpu.write_reg_mode::<USER>(
                         field_a(instr),
                         pc.wrapping_add(INSTRUCTION_BYTES).wrapping_add(offset),
                     );
@@ -288,7 +358,7 @@ impl<'memory> FastCore<'memory> {
     fn burst(&mut self, cpu: &mut Emulator) {
         let divided = self.memory.clock_divider() != 0;
         if divided && self.pit.is_none() {
-            self.context = None;
+            self.refresh_context(cpu);
             cpu.tick();
             return;
         }
@@ -302,23 +372,18 @@ impl<'memory> FastCore<'memory> {
             cpu.count = cpu.count.wrapping_add(1);
             return;
         }
+        self.refresh_context(cpu);
         if divided {
-            self.context = None;
             cpu.finish_tick();
             return;
         }
 
-        let context = TranslationContext {
-            pid: cpu.cregfile[CREG_PID],
-            kernel: cpu.get_kmode(),
-            tlb_revision: cpu.tlb.revision(),
-        };
-        self.refresh_context(context);
+        let kernel = cpu.get_kmode();
         let Some(mut page) = self.code_page(cpu) else {
             cpu.finish_tick();
             return;
         };
-        if context.kernel && self.memory.clock_divider() == 0 {
+        if kernel && self.memory.clock_divider() == 0 {
             let instr = page.word(cpu.pc).load(SeqCst);
             if matches!(
                 instr >> 27,
@@ -350,7 +415,7 @@ impl<'memory> FastCore<'memory> {
             }
             let mut issued = 0;
             loop {
-                issued += if context.kernel {
+                issued += if kernel {
                     self.run_page::<false>(cpu, page, limit - issued)
                 } else {
                     self.run_page::<true>(cpu, page, limit - issued)

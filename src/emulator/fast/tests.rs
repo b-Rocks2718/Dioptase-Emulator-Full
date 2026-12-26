@@ -249,6 +249,141 @@ fn seeded_stream_matches_reference() {
     }
 }
 
+// Cover every ALU encoding, including reserved immediate operations. The
+// first result may feed carry to the next instruction or reach a handler.
+#[test]
+fn alu_encodings_and_flag_consumers_match_reference() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    pair.map(0, CODE, CODE, USER_RWX);
+    let mut seed = 0xe203_581d;
+    for psr in [0, 1] {
+        for flags in 0..=ALU_FLAGS {
+            for op in 0..32 {
+                let bits = random(&mut seed);
+                let dest = if bits & 1 == 0 { 0 } else { 31 };
+                let reg = alu_word(op, dest, 31, 3);
+                let imm =
+                    (OPC_ALU_IMM << 27) | (dest << 22) | (31 << 17) | (op << 12) | (bits & 0xfff);
+                for word in [reg, imm] {
+                    pair.creg(CREG_PSR, psr);
+                    pair.creg(CREG_FLG, 0xface_0000 | flags);
+                    pair.reg(31, random(&mut seed));
+                    pair.creg(CREG_KSP, random(&mut seed));
+                    pair.reg(3, random(&mut seed));
+                    pair.one(CODE, CODE, word);
+                }
+                // Chain two register operations without a burst boundary.
+                // Check the last result through both set and the saved FLG.
+                pair.creg(CREG_PSR, psr);
+                pair.creg(CREG_FLG, 0xface_0000 | flags);
+                let next = random(&mut seed) & 31;
+                let cond = random(&mut seed) % LAST_BRANCH_CONDITION + 1;
+                pair.pc(CODE);
+                pair.write(CODE, reg);
+                pair.write(CODE + 4, alu_word(next, 3, 31, 3));
+                pair.write(
+                    CODE + 8,
+                    (OPC_COND_MOVE << 27) | (cond << 22) | COND_MOVE_SET_BIT | (31 << 5),
+                );
+                pair.write(CODE + 12, HALT);
+                assert_eq!(
+                    pair.burst(),
+                    3,
+                    "both ALU results and set must issue together"
+                );
+            }
+        }
+    }
+}
+
+// Random user operands include reserved instructions and faults. Only the
+// code page is mapped, without write permission, so random stores cannot
+// overwrite the stop instructions. Keep taken branches on those stops too.
+#[test]
+fn every_major_opcode_matches_reference_in_user_mode() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX & !2);
+    let mut seed = 0x371c_ae82;
+    for flags in 0..=ALU_FLAGS {
+        for opcode in 0..32 {
+            pair.creg(CREG_PSR, 0);
+            pair.creg(CREG_FLG, flags);
+            for reg in 1..32 {
+                pair.reg(reg, random(&mut seed));
+            }
+            let bits = random(&mut seed);
+            let operands = match opcode {
+                OPC_BRANCH_IMM => ((bits % 19) << 22) | 1,
+                OPC_BRANCH_ABS_REG | OPC_BRANCH_REL_REG => {
+                    let target = if opcode == OPC_BRANCH_ABS_REG {
+                        VIRTUAL_CODE + 8
+                    } else {
+                        4
+                    };
+                    pair.reg(31, target);
+                    ((bits % 19) << 22) | (31 << 5) | 31
+                }
+                _ => bits & 0x07ff_ffff,
+            };
+            pair.one(VIRTUAL_CODE, CODE, (opcode << 27) | operands);
+        }
+    }
+}
+
+// The immediate form has no base register. The other two use r31 so that
+// confusing the user stack pointer with KSP changes the accessed page.
+#[test]
+fn all_addressing_modes_match_reference() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    pair.map(0, CODE, CODE, USER_RWX);
+    pair.map(0, DATA, DATA, USER_RWX);
+    let mut seed = 0x813a_a141;
+    for psr in [0, 1] {
+        pair.creg(CREG_PSR, psr);
+        for opcode in OPC_MEM_WORD_ABS..=OPC_MEM_BYTE_IMM {
+            for y in 0..4 {
+                for load in [0, 1] {
+                    let offset = random(&mut seed) & 0xff;
+                    let disp = DATA - (CODE + 4) + offset;
+                    let (base, fields) = match (opcode - OPC_MEM_WORD_ABS) % 3 {
+                        0 => (DATA, (31 << 17) | (load << 16) | (y << 14) | offset),
+                        1 => (DATA - (CODE + 4), (31 << 17) | (load << 16) | offset),
+                        _ => (0, (load << 21) | disp),
+                    };
+                    pair.reg(31, if psr == 0 { base } else { 0 });
+                    pair.creg(CREG_KSP, if psr == 0 { 0 } else { base });
+                    pair.reg(3, random(&mut seed));
+                    pair.one(CODE, CODE, (opcode << 27) | (3 << 22) | fields);
+                    pair.memory(DATA, 256);
+                }
+            }
+        }
+    }
+}
+
+// A negative offset with the largest shift, and the base register as the data:
+// the store takes the old base, and only then is it incremented.
+#[test]
+fn shifted_offset_with_base_as_data() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.map(0, VIRTUAL_DATA, DATA, USER_RWX);
+    pair.creg(CREG_PSR, 0);
+    pair.reg(31, VIRTUAL_DATA + 8);
+    let minus_one_shifted_by_three = (3 << 12) | 0xfff;
+    pair.one(
+        VIRTUAL_CODE,
+        CODE,
+        (OPC_MEM_WORD_ABS << 27) | (31 << 22) | (31 << 17) | (2 << 14) | minus_one_shifted_by_three,
+    );
+    assert_eq!(pair.cpu.regfile[31], VIRTUAL_DATA);
+    assert_eq!(memory.read_u32(DATA + 8), VIRTUAL_DATA + 8);
+}
+
 // Directed accesses exercise both permission caches and check that a fault
 // prevents base writeback, including a pre-increment across a page boundary.
 #[test]
@@ -276,8 +411,8 @@ fn page_end_accesses_match_reference() {
         "the next page has no entry"
     );
     pair.reg(2, VIRTUAL_DATA + PAGE_BYTES as u32 - 1);
-    pair.one(CODE, CODE, memory_word(OPC_MEM_BYTE_IMM - 2, false, 0, 0));
-    pair.one(CODE, CODE, memory_word(OPC_MEM_BYTE_IMM - 5, true, 0, 0));
+    pair.one(CODE, CODE, memory_word(OPC_MEM_BYTE_ABS, false, 0, 0));
+    pair.one(CODE, CODE, memory_word(OPC_MEM_HALF_ABS, true, 0, 0));
     pair.reg(2, VIRTUAL_DATA + PAGE_BYTES as u32 - 4);
     pair.one(
         CODE,
@@ -355,6 +490,132 @@ fn maintenance_drops_cached_translations() {
     assert_eq!(
         pair.cpu.pc, HANDLER,
         "tlbc also removes a cached code translation"
+    );
+}
+
+// Interrupt a user loop and install a private page over its global one.
+// A private read can coexist with a global write to the same virtual word.
+#[test]
+fn refill_changes_permissions_in_the_suspended_mode() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    let other = DATA + PAGE_BYTES as u32;
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.map(0, VIRTUAL_DATA, DATA, USER_RWX | 0x10);
+    pair.creg(CREG_PSR, 0);
+    pair.reg(2, VIRTUAL_DATA);
+    pair.write(DATA, 7);
+    pair.write(other, 19);
+    pair.write(CODE, memory_word(OPC_MEM_WORD_ABS, true, 0, 0));
+    pair.write(CODE + 4, memory_word(OPC_MEM_WORD_ABS, false, 0, 0));
+    pair.write(CODE + 8, (OPC_BRANCH_IMM << 27) | 0x3f_fffd);
+    pair.pc(VIRTUAL_CODE);
+    assert_eq!(pair.burst(), BURST_TICKS, "warm both data permissions");
+    assert_eq!(pair.cpu.regfile[3], 7);
+    pair.creg(CREG_IMR, IMR_GLOBAL_ENABLE | TIMER_INTERRUPT_BIT);
+    pair.creg(CREG_ISR, TIMER_INTERRUPT_BIT);
+    pair.reg(1, other | (USER_RWX & !2));
+    pair.write(HANDLER, TLB_WRITE);
+    pair.write(HANDLER + 4, RFE);
+    pair.burst();
+    pair.creg(CREG_ISR, 0);
+    pair.burst();
+    assert_eq!(pair.burst(), BURST_TICKS, "resume the interrupted loop");
+    assert_eq!(pair.cpu.regfile[3], 19, "reads now use the private mapping");
+    assert_eq!(memory.read_u32(DATA), 19, "writes still reach the global page");
+    pair.memory(DATA, PAGE_BYTES * 2);
+}
+
+// A handler that takes a permission from the user it has interrupted must also
+// reach what is cached for that mode: after rfe the same access faults.
+#[test]
+fn revoked_permissions_reach_the_suspended_user() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    let store = memory_word(OPC_MEM_WORD_ABS, false, 0, 0);
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.map(0, VIRTUAL_DATA, DATA, USER_RWX);
+    pair.creg(CREG_PSR, 0);
+    pair.reg(2, VIRTUAL_DATA);
+    pair.reg(3, 42);
+    pair.one(VIRTUAL_CODE, CODE, store);
+    pair.one(VIRTUAL_CODE, CODE, OPC_TRAP << 27);
+    pair.reg(1, DATA | (USER_RWX & !2));
+    pair.one(HANDLER, HANDLER, TLB_WRITE);
+    pair.one(HANDLER, HANDLER, RFE);
+    pair.reg(3, 73);
+    pair.one(VIRTUAL_CODE + 4, CODE + 4, store);
+    assert_eq!(pair.cpu.cregfile[CREG_TLBF], 2, "the page is read-only now");
+    assert_eq!(memory.read_u32(DATA), 42, "the faulting store wrote nothing");
+    pair.reg(1, CODE | (USER_RWX & !4));
+    pair.reg(2, VIRTUAL_CODE);
+    pair.one(HANDLER, HANDLER, TLB_WRITE);
+    pair.one(HANDLER, HANDLER, RFE);
+    pair.one(VIRTUAL_CODE + 4, CODE + 4, alu_word(OP_ADD, 0, 0, 0));
+    assert_eq!(
+        pair.cpu.cregfile[CREG_TLBF], 4,
+        "the code page is no longer executable"
+    );
+}
+
+// The same for an eviction and for another PID. The code page is global, or
+// its own miss would hide the one of the data page.
+#[test]
+fn eviction_and_pid_reach_the_suspended_user() {
+    for new_pid in [false, true] {
+        let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+        let mut pair = Pair::new(&memory);
+        let load = memory_word(OPC_MEM_WORD_ABS, true, 0, 0);
+        pair.map(0, VIRTUAL_DATA, DATA, USER_RWX);
+        pair.map(0, VIRTUAL_CODE, CODE, USER_RWX | 0x10);
+        for vpn in 0..super::super::tlb::TLB_ENTRIES as u32 - 2 {
+            pair.map(0, 0x9000_0000 + vpn * PAGE_BYTES as u32, DATA, USER_RWX);
+        }
+        pair.creg(CREG_PSR, 0);
+        pair.reg(2, VIRTUAL_DATA);
+        pair.one(VIRTUAL_CODE, CODE, load);
+        pair.one(VIRTUAL_CODE, CODE, OPC_TRAP << 27);
+        if new_pid {
+            pair.reg(1, 17);
+            pair.one(HANDLER, HANDLER, PRIV | (1 << 12) | (1 << 22) | (1 << 17));
+        } else {
+            pair.reg(1, DATA | USER_RWX);
+            pair.reg(2, 0xa000_0000);
+            pair.one(HANDLER, HANDLER, TLB_WRITE);
+        }
+        pair.one(HANDLER, HANDLER, RFE);
+        pair.reg(2, VIRTUAL_DATA);
+        pair.one(VIRTUAL_CODE + 4, CODE + 4, load);
+        assert_eq!(
+            (pair.cpu.cregfile[CREG_TLBF], pair.cpu.pc),
+            (0, HANDLER),
+            "the data page misses, new PID: {new_pid}"
+        );
+    }
+}
+
+// What is not touched stays: neither a trip through a handler nor a refill of
+// another page may cost the user its translations. That is what the cache is
+// for, and no comparison with the reference would notice its loss.
+#[test]
+fn unrelated_refill_keeps_translations() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.creg(CREG_PSR, 0);
+    pair.one(VIRTUAL_CODE, CODE, OPC_TRAP << 27);
+    pair.reg(1, DATA | USER_RWX);
+    pair.reg(2, VIRTUAL_CODE + 0x10000);
+    pair.one(HANDLER, HANDLER, TLB_WRITE);
+    pair.one(HANDLER, HANDLER, RFE);
+    assert!(
+        pair.fast
+            .user
+            .code
+            .iter()
+            .flatten()
+            .any(|page| page.base == VIRTUAL_CODE),
+        "the user's code page is still cached"
     );
 }
 
@@ -444,6 +705,45 @@ fn self_modified_code_is_fetched_again() {
         "the new instruction ran"
     );
     pair.memory(CODE, 12);
+}
+
+// Keep the reader's translation warm while another core patches the low
+// byte of its instruction. Joining orders the SeqCst store before refetch.
+// A DMA beat then replaces the whole word via the physical range API.
+#[test]
+fn code_changes_from_another_core_and_dma_are_visible() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    let add = (OPC_ALU_IMM << 27) | (1 << 22) | (OP_ADD << 12);
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.creg(CREG_PSR, 0);
+    pair.one(VIRTUAL_CODE, CODE, add | 1);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut writer =
+                Emulator::from_shared(Arc::clone(&memory), InterruptController::new(2, false), 1);
+            writer.asleep = false;
+            writer.pc = DATA;
+            writer.regfile[2] = CODE;
+            writer.regfile[3] = 2;
+            memory.write_u32(DATA, memory_word(OPC_MEM_BYTE_ABS, false, 0, 0));
+            memory.write_u32(DATA + 4, HALT);
+            FastCore::new(&memory).burst(&mut writer);
+            assert_eq!(writer.pc, DATA + 4, "the other core issued the byte store");
+        });
+    });
+    pair.exact.memory.write(CODE, 2);
+    pair.pc(VIRTUAL_CODE);
+    pair.burst();
+    assert_eq!(
+        pair.cpu.regfile[1], 2,
+        "the user alias sees the kernel store"
+    );
+    memory.write_phys_range(CODE, &(add | 3).to_le_bytes());
+    pair.exact.memory.write_u32(CODE, add | 3);
+    pair.pc(VIRTUAL_CODE);
+    pair.burst();
+    assert_eq!(pair.cpu.regfile[1], 3, "fetch sees a completed DMA beat");
 }
 
 // A loop across two pages stays in one burst. Leaving for a page that cannot

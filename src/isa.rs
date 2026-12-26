@@ -7,14 +7,21 @@ pub(crate) const PAGE_OFFSET: u32 = PAGE_BYTES as u32 - 1;
 pub(crate) const WORDS_PER_PAGE: usize = PAGE_BYTES / size_of::<u32>();
 
 // Major opcodes: bits 31..27 of every instruction. The memory and atomic
-// opcodes form contiguous blocks that are decoded by offset from the block's
-// first opcode, so only each block's endpoints are named.
+// opcodes form contiguous blocks. Each memory opcode fixes both the width
+// and the addressing mode for the burst decoder.
 pub(crate) const OPC_ALU: u32 = 0;
 pub(crate) const OPC_ALU_IMM: u32 = 1;
 pub(crate) const OPC_LUI: u32 = 2;
 // Loads/stores: word, double, then byte, each as absolute, PC-relative, and
 // PC-relative immediate.
 pub(crate) const OPC_MEM_WORD_ABS: u32 = 3;
+pub(crate) const OPC_MEM_WORD_REL: u32 = 4;
+pub(crate) const OPC_MEM_WORD_IMM: u32 = 5;
+pub(crate) const OPC_MEM_HALF_ABS: u32 = 6;
+pub(crate) const OPC_MEM_HALF_REL: u32 = 7;
+pub(crate) const OPC_MEM_HALF_IMM: u32 = 8;
+pub(crate) const OPC_MEM_BYTE_ABS: u32 = 9;
+pub(crate) const OPC_MEM_BYTE_REL: u32 = 10;
 pub(crate) const OPC_MEM_BYTE_IMM: u32 = 11;
 pub(crate) const OPC_BRANCH_IMM: u32 = 12;
 pub(crate) const OPC_BRANCH_ABS_REG: u32 = 13;

@@ -9,6 +9,7 @@ dependencies = [
  "bmp",
  "image",
  "piston_window",
+ "winit",
 ]
 
 [[package]]

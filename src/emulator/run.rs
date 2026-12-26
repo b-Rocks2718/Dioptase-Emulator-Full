@@ -65,6 +65,8 @@ pub struct RunConfig {
     // Per-core tick budget; 0 means unlimited.
     pub max_cycles: u32,
     pub with_graphics: bool,
+    // Capture the pointer as soon as the window has focus (`--capture-mouse`).
+    pub capture_mouse: bool,
     pub audio_mode: AudioMode,
     pub use_uart_rx: bool,
     pub sd_dma_ticks_per_word: u32,
@@ -81,6 +83,7 @@ impl Default for RunConfig {
             sched: ScheduleMode::Free,
             max_cycles: 0,
             with_graphics: false,
+            capture_mouse: false,
             audio_mode: AudioMode::Disabled,
             use_uart_rx: false,
             sd_dma_ticks_per_word: 1,
@@ -327,7 +330,7 @@ pub fn run_program(
 
     // The window must be created on the main thread before cores start.
     let graphics = (config.with_graphics && headless.is_none())
-        .then(|| Graphics::new(Arc::clone(&memory)));
+        .then(|| Graphics::new(Arc::clone(&memory), config.capture_mouse));
     let (audio_mode, audio_output) = AudioPlayback::start(config.audio_mode, Arc::clone(&memory));
     // Audio capture consumes the device on wall-clock time, so core 0 must not
     // also consume it on emulated ticks.

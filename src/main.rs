@@ -20,7 +20,7 @@ use emulator::{Emulator, RunConfig, ScheduleMode, run_program, set_trace_interru
 use headless::HeadlessOptions;
 use memory::{Memory, SdSlot};
 
-const USAGE: &str = "Usage: cargo run -- --ram <file>.hex [--sd0 <sd0.bin>] [--sd1 <sd1.bin>] [--sd0-out <sd0-out.bin>] [--sd1-out <sd1-out.bin>] [--vga] [--audio|--audio-fast] [--uart] [--debug|--debugc] [--trace-ints] [--cores N] [--sched free|rr|random] [--max-cycles N] [--sd-dma-ticks N] [--profile <report.txt>] [--symbols <file.hex>]... [--user-symbols <file.hex>]... [--profile-start user|<label>|0xADDR] [--profile-stop <label>|0xADDR] [--headless [--input-script <file>] [--shot-dir <dir>] [--shot-every N] [--exit-frame N] [--audio-capture <file.raw>]]";
+const USAGE: &str = "Usage: cargo run -- --ram <file>.hex [--sd0 <sd0.bin>] [--sd1 <sd1.bin>] [--sd0-out <sd0-out.bin>] [--sd1-out <sd1-out.bin>] [--vga [--capture-mouse]] [--audio|--audio-fast] [--uart] [--debug|--debugc] [--trace-ints] [--cores N] [--sched free|rr|random] [--max-cycles N] [--sd-dma-ticks N] [--profile <report.txt>] [--symbols <file.hex>]... [--user-symbols <file.hex>]... [--profile-start user|<label>|0xADDR] [--profile-stop <label>|0xADDR] [--headless [--input-script <file>] [--shot-dir <dir>] [--shot-every N] [--exit-frame N] [--audio-capture <file.raw>]]";
 
 // Print an error and exit with status 1.
 fn fail(message: impl std::fmt::Display) -> ! {
@@ -80,6 +80,7 @@ fn parse_args(args: &[String]) -> Options {
         };
         match flag {
             "--vga" => config.with_graphics = true,
+            "--capture-mouse" => config.capture_mouse = true,
             "--audio" | "--audio-fast" => {
                 if audio_flag.is_some_and(|prev| prev != flag) {
                     fail("Error: --audio and --audio-fast are mutually exclusive");
@@ -133,6 +134,9 @@ fn parse_args(args: &[String]) -> Options {
         || headless.audio_capture.is_some();
     if headless_only && !headless.enabled {
         fail("Error: --input-script, --shot-dir, --shot-every, --exit-frame, and --audio-capture require --headless");
+    }
+    if config.capture_mouse && !config.with_graphics {
+        fail("Error: --capture-mouse requires --vga");
     }
     if headless.enabled {
         config.headless = Some(Arc::new(headless));

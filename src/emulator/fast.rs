@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::isa::{PAGE_OFFSET, WORDS_PER_PAGE};
+use crate::isa::{
+    OPC_MEM_BYTE_ABS, OPC_MEM_BYTE_REL, OPC_MEM_HALF_ABS, OPC_MEM_HALF_IMM, OPC_MEM_HALF_REL,
+    OPC_MEM_WORD_IMM, OPC_MEM_WORD_REL, PAGE_OFFSET, WORDS_PER_PAGE,
+};
 
 // Bound host stop and interrupt polling latency when nothing else ends a burst.
 const BURST_TICKS: u32 = 512;
@@ -214,13 +217,18 @@ impl<'memory> FastCore<'memory> {
 
     // Reuse a translation only for the same virtual page and access kind.
     #[inline]
-    fn data_page(&mut self, cpu: &Emulator, addr: u32, is_load: bool) -> Option<Page<'memory>> {
+    fn data_page<const USER: bool>(
+        &mut self,
+        cpu: &Emulator,
+        addr: u32,
+        is_load: bool,
+    ) -> Option<Page<'memory>> {
         let base = addr & !PAGE_OFFSET;
         let slot = (addr as usize / crate::isa::PAGE_BYTES) % DATA_CACHE_PAGES;
-        let bank = if cpu.get_kmode() {
-            &mut self.kernel
-        } else {
+        let bank = if USER {
             &mut self.user
+        } else {
+            &mut self.kernel
         };
         let cache = if is_load {
             &mut bank.reads
@@ -240,20 +248,20 @@ impl<'memory> FastCore<'memory> {
 
     // Execute an aligned plain-storage load or store. The reference issues
     // unaligned accesses with their diagnostics, and handles MMIO and faults.
-    #[inline]
-    fn try_memory(
+    #[inline(always)]
+    fn try_memory<const USER: bool>(
         &mut self,
         cpu: &mut Emulator,
         instr: u32,
         width: Width,
         mode: AddrMode,
     ) -> Option<()> {
-        let (addr, is_load, writeback) = cpu.memory_operands(instr, mode);
+        let (addr, is_load, writeback) = cpu.memory_operands::<USER>(instr, mode);
         let size = width.bytes();
         if addr & (size - 1) != 0 {
             return None;
         }
-        let page = self.data_page(cpu, addr, is_load)?;
+        let page = self.data_page::<USER>(cpu, addr, is_load)?;
         let word = page.word(addr);
         let reg = field_a(instr);
         let shift = (addr % INSTRUCTION_BYTES) * u8::BITS;
@@ -263,18 +271,18 @@ impl<'memory> FastCore<'memory> {
             Width::Word => u32::MAX,
         };
         if is_load {
-            cpu.write_reg(reg, (word.load(SeqCst) >> shift) & mask);
+            cpu.write_reg_mode::<USER>(reg, (word.load(SeqCst) >> shift) & mask);
         } else if width == Width::Word {
-            word.store(cpu.get_reg(reg), SeqCst);
+            word.store(cpu.get_reg_mode::<USER>(reg), SeqCst);
         } else {
-            let value = (cpu.get_reg(reg) & mask) << shift;
+            let value = (cpu.get_reg_mode::<USER>(reg) & mask) << shift;
             let mask = mask << shift;
             // Merge with the latest word so a concurrent narrow store to an
             // adjacent byte or halfword cannot be lost.
             let _ = word.try_update(SeqCst, SeqCst, |old| Some((old & !mask) | value));
         }
         if let Some((reg, value)) = writeback {
-            cpu.write_reg(reg, value);
+            cpu.write_reg_mode::<USER>(reg, value);
         }
         cpu.advance();
         Some(())
@@ -282,6 +290,8 @@ impl<'memory> FastCore<'memory> {
 
     // Issue ordinary instructions from one translated code page. None of the
     // cases that end the burst have made any architectural changes yet.
+    // PSR cannot change here. USER selects both the translation bank and
+    // the register rules (ordinary r31 in user mode, KSP in kernel mode).
     fn run_page<const USER: bool>(
         &mut self,
         cpu: &mut Emulator,
@@ -301,20 +311,32 @@ impl<'memory> FastCore<'memory> {
                 OPC_ALU => cpu.try_alu_instr::<false, USER>(instr),
                 OPC_ALU_IMM => cpu.try_alu_instr::<true, USER>(instr),
                 OPC_LUI => {
-                    cpu.write_reg(field_a(instr), instr << 10);
+                    cpu.write_reg_mode::<USER>(field_a(instr), instr << 10);
                     cpu.advance();
                     Some(())
                 }
-                OPC_MEM_WORD_ABS..=OPC_MEM_BYTE_IMM => {
+                // Specialize the frequent absolute accesses by width. Share
+                // one decoder for the less frequent PC-relative forms.
+                OPC_MEM_WORD_ABS => {
+                    self.try_memory::<USER>(cpu, instr, Width::Word, AddrMode::Absolute)
+                }
+                OPC_MEM_HALF_ABS => {
+                    self.try_memory::<USER>(cpu, instr, Width::Half, AddrMode::Absolute)
+                }
+                OPC_MEM_BYTE_ABS => {
+                    self.try_memory::<USER>(cpu, instr, Width::Byte, AddrMode::Absolute)
+                }
+                OPC_MEM_WORD_REL | OPC_MEM_WORD_IMM | OPC_MEM_HALF_REL | OPC_MEM_HALF_IMM
+                | OPC_MEM_BYTE_REL | OPC_MEM_BYTE_IMM => {
                     let group = (opcode - OPC_MEM_WORD_ABS) as usize;
-                    self.try_memory(cpu, instr, WIDTHS[group / 3], MODES[group % 3])
+                    self.try_memory::<USER>(cpu, instr, WIDTHS[group / 3], MODES[group % 3])
                 }
                 OPC_BRANCH_IMM => cpu.try_branch_imm(instr),
                 OPC_BRANCH_ABS_REG => cpu.try_branch_reg::<false>(instr),
                 OPC_BRANCH_REL_REG => cpu.try_branch_reg::<true>(instr),
                 OPC_ADPC => {
                     let offset = alu::sign_extend(instr, 22);
-                    cpu.write_reg(
+                    cpu.write_reg_mode::<USER>(
                         field_a(instr),
                         pc.wrapping_add(INSTRUCTION_BYTES).wrapping_add(offset),
                     );

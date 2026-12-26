@@ -73,7 +73,8 @@ pub struct Tlb {
     // Diagnostic only (the profiler's flush re-miss count); never affects
     // translation. Keys (global, pid, vpn) of a same-size TLB that receives
     // the same fills and `tlbi`s but ignores `tlbc`, oldest first: a real
-    // miss that this shadow would have hit was caused by a flush.
+    // miss that this shadow would have hit is put down to a flush. That is an
+    // estimate, since the shadow does not evict by class as the TLB does.
     shadow: Vec<(bool, u32, u32)>,
 }
 

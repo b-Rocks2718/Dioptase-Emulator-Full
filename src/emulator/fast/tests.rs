@@ -364,6 +364,26 @@ fn all_addressing_modes_match_reference() {
     }
 }
 
+// A negative offset with the largest shift, and the base register as the data:
+// the store takes the old base, and only then is it incremented.
+#[test]
+fn shifted_offset_with_base_as_data() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.map(0, VIRTUAL_DATA, DATA, USER_RWX);
+    pair.creg(CREG_PSR, 0);
+    pair.reg(31, VIRTUAL_DATA + 8);
+    let minus_one_shifted_by_three = (3 << 12) | 0xfff;
+    pair.one(
+        VIRTUAL_CODE,
+        CODE,
+        (OPC_MEM_WORD_ABS << 27) | (31 << 22) | (31 << 17) | (2 << 14) | minus_one_shifted_by_three,
+    );
+    assert_eq!(pair.cpu.regfile[31], VIRTUAL_DATA);
+    assert_eq!(memory.read_u32(DATA + 8), VIRTUAL_DATA + 8);
+}
+
 // Directed accesses exercise both permission caches and check that a fault
 // prevents base writeback, including a pre-increment across a page boundary.
 #[test]
@@ -504,6 +524,99 @@ fn refill_changes_permissions_in_the_suspended_mode() {
     assert_eq!(pair.cpu.regfile[3], 19, "reads now use the private mapping");
     assert_eq!(memory.read_u32(DATA), 19, "writes still reach the global page");
     pair.memory(DATA, PAGE_BYTES * 2);
+}
+
+// A handler that takes a permission from the user it has interrupted must also
+// reach what is cached for that mode: after rfe the same access faults.
+#[test]
+fn revoked_permissions_reach_the_suspended_user() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    let store = memory_word(OPC_MEM_WORD_ABS, false, 0, 0);
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.map(0, VIRTUAL_DATA, DATA, USER_RWX);
+    pair.creg(CREG_PSR, 0);
+    pair.reg(2, VIRTUAL_DATA);
+    pair.reg(3, 42);
+    pair.one(VIRTUAL_CODE, CODE, store);
+    pair.one(VIRTUAL_CODE, CODE, OPC_TRAP << 27);
+    pair.reg(1, DATA | (USER_RWX & !2));
+    pair.one(HANDLER, HANDLER, TLB_WRITE);
+    pair.one(HANDLER, HANDLER, RFE);
+    pair.reg(3, 73);
+    pair.one(VIRTUAL_CODE + 4, CODE + 4, store);
+    assert_eq!(pair.cpu.cregfile[CREG_TLBF], 2, "the page is read-only now");
+    assert_eq!(memory.read_u32(DATA), 42, "the faulting store wrote nothing");
+    pair.reg(1, CODE | (USER_RWX & !4));
+    pair.reg(2, VIRTUAL_CODE);
+    pair.one(HANDLER, HANDLER, TLB_WRITE);
+    pair.one(HANDLER, HANDLER, RFE);
+    pair.one(VIRTUAL_CODE + 4, CODE + 4, alu_word(OP_ADD, 0, 0, 0));
+    assert_eq!(
+        pair.cpu.cregfile[CREG_TLBF], 4,
+        "the code page is no longer executable"
+    );
+}
+
+// The same for an eviction and for another PID. The code page is global, or
+// its own miss would hide the one of the data page.
+#[test]
+fn eviction_and_pid_reach_the_suspended_user() {
+    for new_pid in [false, true] {
+        let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+        let mut pair = Pair::new(&memory);
+        let load = memory_word(OPC_MEM_WORD_ABS, true, 0, 0);
+        pair.map(0, VIRTUAL_DATA, DATA, USER_RWX);
+        pair.map(0, VIRTUAL_CODE, CODE, USER_RWX | 0x10);
+        for vpn in 0..super::super::tlb::TLB_ENTRIES as u32 - 2 {
+            pair.map(0, 0x9000_0000 + vpn * PAGE_BYTES as u32, DATA, USER_RWX);
+        }
+        pair.creg(CREG_PSR, 0);
+        pair.reg(2, VIRTUAL_DATA);
+        pair.one(VIRTUAL_CODE, CODE, load);
+        pair.one(VIRTUAL_CODE, CODE, OPC_TRAP << 27);
+        if new_pid {
+            pair.reg(1, 17);
+            pair.one(HANDLER, HANDLER, PRIV | (1 << 12) | (1 << 22) | (1 << 17));
+        } else {
+            pair.reg(1, DATA | USER_RWX);
+            pair.reg(2, 0xa000_0000);
+            pair.one(HANDLER, HANDLER, TLB_WRITE);
+        }
+        pair.one(HANDLER, HANDLER, RFE);
+        pair.reg(2, VIRTUAL_DATA);
+        pair.one(VIRTUAL_CODE + 4, CODE + 4, load);
+        assert_eq!(
+            (pair.cpu.cregfile[CREG_TLBF], pair.cpu.pc),
+            (0, HANDLER),
+            "the data page misses, new PID: {new_pid}"
+        );
+    }
+}
+
+// What is not touched stays: neither a trip through a handler nor a refill of
+// another page may cost the user its translations. That is what the cache is
+// for, and no comparison with the reference would notice its loss.
+#[test]
+fn unrelated_refill_keeps_translations() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.creg(CREG_PSR, 0);
+    pair.one(VIRTUAL_CODE, CODE, OPC_TRAP << 27);
+    pair.reg(1, DATA | USER_RWX);
+    pair.reg(2, VIRTUAL_CODE + 0x10000);
+    pair.one(HANDLER, HANDLER, TLB_WRITE);
+    pair.one(HANDLER, HANDLER, RFE);
+    assert!(
+        pair.fast
+            .user
+            .code
+            .iter()
+            .flatten()
+            .any(|page| page.base == VIRTUAL_CODE),
+        "the user's code page is still cached"
+    );
 }
 
 // Catch stale PID and mode permissions alongside synchronous fault ordering.

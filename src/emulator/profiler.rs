@@ -958,7 +958,7 @@ pub fn format_report(profiles: &[CoreProfile], symbols: &Symbols) -> String {
     let remisses: u64 = profiles.iter().map(|p| p.tlb_flush_remisses).sum();
     let _ = writeln!(
         out,
-        "TLB misses: {}; {} ({:.2}%) would have hit if tlbc never ran.",
+        "TLB misses: {}; an estimated {} ({:.2}%) would have hit if tlbc never ran.",
         misses,
         remisses,
         percent(remisses, misses)

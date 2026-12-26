@@ -120,7 +120,8 @@ every fill and `tlbi` but ignores `tlbc`. The profiler counts a miss as
 caused by a clear if the shadow still holds the key. The shadow evicts
 the oldest entry overall. The actual TLB prefers the oldest entry of the
 incoming class (private or global), so the estimate can differ when both
-classes are in use.
+classes are in use. An atomic whose read and write mappings lead to different
+physical pages is counted as a miss as well.
 
 The report ends with the user instructions that entered the kernel, per entry point: for a TLB miss, the load or store whose address missed (or the first instruction on a new code page); for a syscall, the `trap`. Mapping those PCs to the program's labels (assemble it with `basm -g` and look them up in its `#label` lines) shows which loop's access pattern overflows the 16-entry TLB.
 

@@ -57,19 +57,19 @@ struct TlbEntry {
     vpn: u32,
     value: u32,
     global: bool,
-    // Insertion sequence number used for oldest-first eviction.
-    seq: u64,
 }
 
 // Fixed-capacity TLB for one core.
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Tlb {
+    // Insertion order, oldest first. Updating a mapping keeps its age.
     entries: Vec<TlbEntry>,
-    next_seq: u64,
     // Changes on every TLB mutation. The fast core checks for changes after
     // at most one reference instruction, so wraparound cannot hide a write.
     revision: u32,
+    // The written or invalidated VPN and any eviction. None means a full clear.
+    changed: Option<(u32, Option<u32>)>,
     // Diagnostic only (the profiler's flush re-miss count); never affects
     // translation. Keys (global, pid, vpn) of a same-size TLB that receives
     // the same fills and `tlbi`s but ignores `tlbc`, oldest first: a real
@@ -82,7 +82,7 @@ impl Tlb {
     pub fn new() -> Tlb {
         Tlb {
             entries: Vec::with_capacity(TLB_ENTRIES),
-            next_seq: 0,
+            changed: None,
             revision: 0,
             shadow: Vec::with_capacity(TLB_ENTRIES),
         }
@@ -91,6 +91,12 @@ impl Tlb {
     // Identifies the current set of mappings and permissions to the local core.
     pub(super) fn revision(&self) -> u32 {
         self.revision
+    }
+
+    // A refill can change two translations. If several changes intervened,
+    // the last one alone cannot identify all the stale pages.
+    pub(super) fn changed_since(&self, revision: u32) -> Option<(u32, Option<u32>)> {
+        if self.revision == revision.wrapping_add(1) { self.changed } else { None }
     }
 
     // Index of the private entry for (pid, vpn), if resident.
@@ -149,6 +155,7 @@ impl Tlb {
     // Insert or replace a mapping (tlbw), evicting at capacity.
     pub fn write(&mut self, pid: u32, vpn: u32, value: u32) {
         self.revision = self.revision.wrapping_add(1);
+        self.changed = Some((vpn, None));
         let global = value & TLB_FLAG_GLOBAL != 0;
         let existing = if global {
             self.find_global(vpn)
@@ -167,36 +174,19 @@ impl Tlb {
             return;
         }
         if self.entries.len() >= TLB_ENTRIES {
-            self.evict_one(global);
+            // Prefer the oldest entry of the incoming class, otherwise the
+            // oldest overall. Shifting at most 15 entries preserves that order.
+            let i = self.entries.iter().position(|e| e.global == global).unwrap_or(0);
+            let evicted = self.entries.remove(i);
+            self.changed = Some((vpn, Some(evicted.vpn)));
         }
-        self.entries.push(TlbEntry {
-            pid,
-            vpn,
-            value,
-            global,
-            seq: self.next_seq,
-        });
-        self.next_seq += 1;
-    }
-
-    // Drop the oldest entry, preferring the incoming entry's class.
-    fn evict_one(&mut self, prefer_global: bool) {
-        let oldest_in = |global: bool| {
-            self.entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.global == global)
-                .min_by_key(|(_, e)| e.seq)
-                .map(|(i, _)| i)
-        };
-        if let Some(i) = oldest_in(prefer_global).or_else(|| oldest_in(!prefer_global)) {
-            self.entries.swap_remove(i);
-        }
+        self.entries.push(TlbEntry { pid, vpn, value, global });
     }
 
     // Remove both the private (pid, vpn) and the global vpn mapping (tlbi).
     pub fn invalidate(&mut self, pid: u32, vpn: u32) {
         self.revision = self.revision.wrapping_add(1);
+        self.changed = Some((vpn, None));
         self.entries
             .retain(|e| !(e.vpn == vpn && (e.global || e.pid == pid)));
         self.shadow
@@ -206,6 +196,7 @@ impl Tlb {
     // Remove every mapping (tlbc). The diagnostic shadow keeps its keys.
     pub fn clear(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.changed = None;
         self.entries.clear();
     }
 
@@ -220,10 +211,8 @@ impl Tlb {
 
     // Print resident entries for the debugger, oldest first within each class.
     pub(super) fn debug_dump(&self) {
-        let mut sorted = self.entries.clone();
-        sorted.sort_by_key(|e| e.seq);
         for (title, global) in [("private", false), ("global", true)] {
-            let class: Vec<&TlbEntry> = sorted.iter().filter(|e| e.global == global).collect();
+            let class: Vec<&TlbEntry> = self.entries.iter().filter(|e| e.global == global).collect();
             println!("TLB {}: {} entries", title, class.len());
             if class.is_empty() {
                 println!("  (empty)");
@@ -291,6 +280,25 @@ mod tests {
             tlb.write(8, vpn, RWX);
         }
         assert!(!tlb.miss_caused_by_clear(8, 3), "evicted by capacity, not by a clear");
+    }
+
+    // An update leaves the oldest private entry first in its class. A
+    // subsequent global fill must still evict the older global entry.
+    #[test]
+    fn eviction_preserves_age_and_prefers_the_incoming_class() {
+        let mut tlb = Tlb::new();
+        tlb.write(0, 0, RWX | TLB_FLAG_GLOBAL);
+        for vpn in 1..TLB_ENTRIES as u32 {
+            tlb.write(0, vpn, RWX);
+        }
+        tlb.write(0, 1, TLB_FLAG_READ);
+        let revision = tlb.revision();
+        tlb.write(0, 100, RWX);
+        assert_eq!(tlb.changed_since(revision), Some((100, Some(1))));
+        assert_eq!(tlb.read(0, 1), None, "rewriting an entry must not renew it");
+        tlb.write(0, 101, RWX | TLB_FLAG_GLOBAL);
+        assert_eq!(tlb.read(0, 0), None, "the global fill evicts the global entry");
+        assert_eq!(tlb.changed_since(revision), None, "two fills need a full flush");
     }
 
     #[test]

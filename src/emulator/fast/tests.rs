@@ -358,6 +358,39 @@ fn maintenance_drops_cached_translations() {
     );
 }
 
+// Interrupt a user loop and install a private page over its global one.
+// A private read can coexist with a global write to the same virtual word.
+#[test]
+fn refill_changes_permissions_in_the_suspended_mode() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    let other = DATA + PAGE_BYTES as u32;
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.map(0, VIRTUAL_DATA, DATA, USER_RWX | 0x10);
+    pair.creg(CREG_PSR, 0);
+    pair.reg(2, VIRTUAL_DATA);
+    pair.write(DATA, 7);
+    pair.write(other, 19);
+    pair.write(CODE, memory_word(OPC_MEM_WORD_ABS, true, 0, 0));
+    pair.write(CODE + 4, memory_word(OPC_MEM_WORD_ABS, false, 0, 0));
+    pair.write(CODE + 8, (OPC_BRANCH_IMM << 27) | 0x3f_fffd);
+    pair.pc(VIRTUAL_CODE);
+    assert_eq!(pair.burst(), BURST_TICKS, "warm both data permissions");
+    assert_eq!(pair.cpu.regfile[3], 7);
+    pair.creg(CREG_IMR, IMR_GLOBAL_ENABLE | TIMER_INTERRUPT_BIT);
+    pair.creg(CREG_ISR, TIMER_INTERRUPT_BIT);
+    pair.reg(1, other | (USER_RWX & !2));
+    pair.write(HANDLER, TLB_WRITE);
+    pair.write(HANDLER + 4, RFE);
+    pair.burst();
+    pair.creg(CREG_ISR, 0);
+    pair.burst();
+    assert_eq!(pair.burst(), BURST_TICKS, "resume the interrupted loop");
+    assert_eq!(pair.cpu.regfile[3], 19, "reads now use the private mapping");
+    assert_eq!(memory.read_u32(DATA), 19, "writes still reach the global page");
+    pair.memory(DATA, PAGE_BYTES * 2);
+}
+
 // Catch stale PID and mode permissions alongside synchronous fault ordering.
 #[test]
 fn privilege_and_fault_sequence_matches_reference() {

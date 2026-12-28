@@ -93,6 +93,13 @@ fn creg_defined(idx: usize) -> bool {
     CREG_NAMES.get(idx).is_some_and(|name| name.is_some())
 }
 
+// Groups of privileged instructions (bits 16:12) and, within crmv, the form
+// (bits 11:10) that reads a control register into a general one.
+const PRIV_TLB: u32 = 0;
+const PRIV_CRMV: u32 = 1;
+const PRIV_RFE: u32 = 3;
+const CRMV_FROM_CREG: u32 = 1;
+
 // IMR[31] globally enables interrupts.
 const IMR_GLOBAL_ENABLE: u32 = 1 << 31;
 // Secondary cores start able to take only the wake-up IPI.
@@ -552,14 +559,19 @@ impl Emulator {
                 }
     }
 
-    // Enter the highest-numbered enabled interrupt, waking the core if needed.
-    fn handle_interrupts(&mut self) {
+    // The lines raised in ISR that the core would take now, 0 for none. Only
+    // lines 0..=15 have vectors; the controller never raises others.
+    fn active_interrupts(&self) -> u32 {
         let imr = self.cregfile[CREG_IMR];
         if imr & IMR_GLOBAL_ENABLE == 0 {
-            return;
+            return 0;
         }
-        // Only lines 0..=15 have vectors; the controller never raises others.
-        let active = imr & self.cregfile[CREG_ISR] & INTERRUPT_LINES_MASK;
+        imr & self.cregfile[CREG_ISR] & INTERRUPT_LINES_MASK
+    }
+
+    // Enter the highest-numbered enabled interrupt, waking the core if needed.
+    fn handle_interrupts(&mut self) {
+        let active = self.active_interrupts();
         if active == 0 {
             return;
         }
@@ -569,7 +581,7 @@ impl Emulator {
                 self.core_id,
                 format_interrupts(active),
                 active,
-                imr,
+                self.cregfile[CREG_IMR],
                 self.pc
             );
         }
@@ -1074,8 +1086,8 @@ impl Emulator {
         }
         let sub = (instr >> 10) & 3;
         match (instr >> 12) & 0x1F {
-            0 => self.tlb_op(instr, sub),
-            1 => self.crmv_op(instr, sub),
+            PRIV_TLB => self.tlb_op(instr, sub),
+            PRIV_CRMV => self.crmv_op(instr, sub),
             2 => match sub {
                 0 => self.advance(), // mode run
                 1 => {
@@ -1085,7 +1097,7 @@ impl Emulator {
                 }
                 _ => self.halted = true, // mode halt
             },
-            3 if (instr >> 11) & 1 == 0 => self.rfe(instr),
+            PRIV_RFE if (instr >> 11) & 1 == 0 => self.rfe(instr),
             4 => self.ipi_op(instr),
             5 => self.eoi_op(instr),
             _ => self.raise_invalid_instruction(),
@@ -1111,6 +1123,33 @@ impl Emulator {
         self.advance();
     }
 
+    // Execute a crmv that only copies a control register to a general one: it
+    // touches neither translation nor interrupts, so a burst runs on past it.
+    // None for every other privileged instruction, and for an undefined
+    // control register, which the reference path has to report.
+    #[inline]
+    fn try_crmv_read(&mut self, instr: u32) -> Option<()> {
+        let sub = (instr >> 10) & 3;
+        let reads = (instr >> 12) & 0x1F == PRIV_CRMV && sub == CRMV_FROM_CREG;
+        if !reads || !creg_defined(field_b(instr) as usize) {
+            return None;
+        }
+        self.crmv_op(instr, sub);
+        Some(())
+    }
+
+    // Execute a TLB instruction or rfe. Both change only this core's state,
+    // though the caller has to look again at mode, translations and enabled
+    // interrupts. Returns false for every other instruction, untouched.
+    fn try_refill_or_return(&mut self, instr: u32) -> bool {
+        let refill = matches!((instr >> 12) & 0x1F, PRIV_TLB | PRIV_RFE);
+        if instr >> 27 != OPC_PRIVILEGED || !refill || !self.get_kmode() {
+            return false;
+        }
+        self.kernel_instr(instr);
+        true
+    }
+
     // crmv between general and control registers. crmv uses the raw register
     // file, so r31 is not aliased to KSP here.
     // Control-register numbers past TLBF, and the reserved cr10/cr11, are not
@@ -1120,13 +1159,13 @@ impl Emulator {
         let ra = field_a(instr) as usize;
         let rb = field_b(instr) as usize;
         let a_is_creg = matches!(sub, 0 | 2);
-        let b_is_creg = matches!(sub, 1 | 2);
+        let b_is_creg = matches!(sub, CRMV_FROM_CREG | 2);
         if (a_is_creg && !creg_defined(ra)) || (b_is_creg && !creg_defined(rb)) {
             return self.raise_invalid_instruction();
         }
         match sub {
             0 => self.write_creg(ra, self.regfile[rb]),
-            1 if ra != 0 => self.regfile[ra] = self.read_creg(rb),
+            CRMV_FROM_CREG if ra != 0 => self.regfile[ra] = self.read_creg(rb),
             2 => self.write_creg(ra, self.read_creg(rb)),
             3 if ra != 0 => self.regfile[ra] = self.regfile[rb],
             _ => {}

@@ -1,7 +1,13 @@
 // Free-running cores check for interrupts between bursts. Every instruction
-// that can change interrupt eligibility or translation, every fault, and all
+// that can change interrupt eligibility, every fault but a TLB miss, and all
 // side-effecting MMIO go through the reference issue path at a tick boundary.
 // A burst holds timing writes back and skips only ticks with no device work.
+//
+// A TLB miss, the handler's refill and its rfe are the exception, since user
+// code that walks over much memory does little else: they change nothing
+// outside this core, so a burst runs through them. It ends after an rfe that
+// uncovers an interrupt already latched in ISR, which the core has to take
+// before the next instruction.
 //
 // Caches hold successful translations of plain-storage pages, separately for
 // each access permission and mode. A refill invalidates the affected virtual
@@ -116,12 +122,21 @@ impl Translations<'_> {
     }
 }
 
+// An access without a permitted translation: its address and the TLBF bits.
+#[derive(Clone, Copy)]
+struct Miss {
+    addr: u32,
+    flags: u32,
+}
+
 // Per-run caches borrow the shared Memory for the lifetime of the core loop.
 struct FastCore<'memory> {
     memory: &'memory Memory,
     revision: u32,
     user: Translations<'memory>,
     kernel: Translations<'memory>,
+    // Why the last run or jump could not go on, if it was for a TLB miss.
+    miss: Option<Miss>,
     pit: Option<RealTimePit>,
 }
 
@@ -133,6 +148,7 @@ impl<'memory> FastCore<'memory> {
             revision: 0,
             user: Translations::default(),
             kernel: Translations::default(),
+            miss: None,
             pit: None,
         }
     }
@@ -168,26 +184,32 @@ impl<'memory> FastCore<'memory> {
         }
     }
 
-    // Use the architectural lookup on a cache miss. Whole storage pages can
-    // be cached without a per-access MMIO check. Page zero can issue the usual
-    // virtual-address warnings, so it stays on the reference path.
+    // Use the architectural lookup on a cache miss, and note a TLB miss for
+    // whoever ends the run. Whole storage pages can be cached without a
+    // per-access MMIO check. Page zero can issue the usual virtual-address
+    // warnings, so it stays on the reference path.
     #[cold]
-    fn lookup(
-        memory: &'memory Memory,
-        cpu: &Emulator,
-        base: u32,
-        access: Access,
-    ) -> Option<Page<'memory>> {
+    fn lookup(&mut self, cpu: &Emulator, addr: u32, access: Access) -> Option<Page<'memory>> {
+        let base = addr & !PAGE_OFFSET;
         if base == 0 {
             return None;
         }
-        let TlbAccess::Hit(physical) = cpu.translate_page(base, access) else {
-            return None;
-        };
-        Some(Page {
-            base,
-            words: memory.storage_page(physical)?,
-        })
+        match cpu.translate_page(base, access) {
+            TlbAccess::Hit(physical) => Some(Page {
+                base,
+                words: self.memory.storage_page(physical)?,
+            }),
+            TlbAccess::Fault(flags) => {
+                self.miss = Some(Miss { addr, flags });
+                None
+            }
+        }
+    }
+
+    // The translations of one mode.
+    #[inline]
+    fn bank(&mut self, kernel: bool) -> &mut Translations<'memory> {
+        if kernel { &mut self.kernel } else { &mut self.user }
     }
 
     // The page to execute from at the current PC. None if it is not a mapped
@@ -200,18 +222,14 @@ impl<'memory> FastCore<'memory> {
             return None;
         }
         let slot = (base as usize / crate::isa::PAGE_BYTES) % CODE_CACHE_PAGES;
-        let cache = if cpu.get_kmode() {
-            &mut self.kernel
-        } else {
-            &mut self.user
-        };
-        if let Some(page) = cache.code[slot]
+        let kernel = cpu.get_kmode();
+        if let Some(page) = self.bank(kernel).code[slot]
             && page.base == base
         {
             return Some(page);
         }
-        let page = Self::lookup(self.memory, cpu, base, Access::Execute)?;
-        cache.code[slot] = Some(page);
+        let page = self.lookup(cpu, base, Access::Execute)?;
+        self.bank(kernel).code[slot] = Some(page);
         Some(page)
     }
 
@@ -225,23 +243,17 @@ impl<'memory> FastCore<'memory> {
     ) -> Option<Page<'memory>> {
         let base = addr & !PAGE_OFFSET;
         let slot = (addr as usize / crate::isa::PAGE_BYTES) % DATA_CACHE_PAGES;
-        let bank = if USER {
-            &mut self.user
-        } else {
-            &mut self.kernel
-        };
-        let cache = if is_load {
-            &mut bank.reads
-        } else {
-            &mut bank.writes
-        };
-        if let Some(page) = cache[slot]
+        let bank = self.bank(!USER);
+        let cached = if is_load { bank.reads[slot] } else { bank.writes[slot] };
+        if let Some(page) = cached
             && page.base == base
         {
             return Some(page);
         }
         let access = if is_load { Access::Read } else { Access::Write };
-        let page = Self::lookup(self.memory, cpu, base, access)?;
+        let page = self.lookup(cpu, addr, access)?;
+        let bank = self.bank(!USER);
+        let cache = if is_load { &mut bank.reads } else { &mut bank.writes };
         cache[slot] = Some(page);
         Some(page)
     }
@@ -344,6 +356,7 @@ impl<'memory> FastCore<'memory> {
                     Some(())
                 }
                 OPC_COND_MOVE => cpu.try_cond_move(instr),
+                OPC_PRIVILEGED if !USER => cpu.try_crmv_read(instr),
                 _ => None,
             };
             if done.is_none() {
@@ -351,6 +364,23 @@ impl<'memory> FastCore<'memory> {
             }
         }
         limit
+    }
+
+    // Issue the instruction at which a run or a jump has stopped if it is one
+    // that a burst runs through: a TLB miss, a TLB instruction or rfe. None of
+    // them reaches MMIO, so the timing guard may stay held. Returns false for
+    // the rest, which the reference path has to issue at a tick boundary.
+    fn issue_translation(&mut self, cpu: &mut Emulator, page: Page<'memory>) -> bool {
+        if let Some(miss) = self.miss.take() {
+            cpu.pending_tlb_fault = Some(miss.flags);
+            cpu.raise_pending_tlb_miss(miss.addr);
+        } else if cpu.pc & PC_PAGE_TAG != page.base
+            || !cpu.try_refill_or_return(page.word(cpu.pc).load(SeqCst))
+        {
+            return false;
+        }
+        self.refresh_context(cpu);
+        true
     }
 
     // Advance by one serviced tick and as many following quiet ticks as the
@@ -414,22 +444,37 @@ impl<'memory> FastCore<'memory> {
                 limit = limit.min(quiet.saturating_add(1));
             }
             let mut issued = 0;
-            loop {
-                issued += if kernel {
-                    self.run_page::<false>(cpu, page, limit - issued)
-                } else {
-                    self.run_page::<true>(cpu, page, limit - issued)
-                };
-                // Follow a jump to another page. A run that ended for any
-                // other reason still has its PC in this one, at an instruction
-                // for the reference path.
-                if issued == limit || cpu.pc & !PAGE_OFFSET == page.base {
+            let mut next = Some(page);
+            while issued < limit {
+                if let Some(entered) = next {
+                    page = entered;
+                    self.miss = None;
+                    issued += if cpu.get_kmode() {
+                        self.run_page::<false>(cpu, page, limit - issued)
+                    } else {
+                        self.run_page::<true>(cpu, page, limit - issued)
+                    };
+                    if issued == limit {
+                        break;
+                    }
+                    // Follow a jump to another page. A run that ended for any
+                    // other reason still has its PC in this one, at an
+                    // instruction that it could not issue.
+                    if cpu.pc & !PAGE_OFFSET != page.base {
+                        next = self.code_page(cpu);
+                        if next.is_some() {
+                            continue;
+                        }
+                    }
+                }
+                if !self.issue_translation(cpu, page) {
                     break;
                 }
-                let Some(next) = self.code_page(cpu) else {
+                issued += 1;
+                if cpu.active_interrupts() != 0 {
                     break;
-                };
-                page = next;
+                }
+                next = self.code_page(cpu);
             }
             issued
         };

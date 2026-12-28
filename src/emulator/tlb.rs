@@ -100,16 +100,20 @@ impl Tlb {
         if self.revision == revision.wrapping_add(1) { self.changed } else { None }
     }
 
-    // Index of the private entry for (pid, vpn), if resident.
-    fn find_private(&self, pid: u32, vpn: u32) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|e| !e.global && e.pid == pid && e.vpn == vpn)
-    }
-
-    // Index of the global entry for vpn, if resident.
-    fn find_global(&self, vpn: u32) -> Option<usize> {
-        self.entries.iter().position(|e| e.global && e.vpn == vpn)
+    // Indices of the private entry for (pid, vpn) and of the global one for
+    // vpn, where resident. One pass, since most calls find neither.
+    fn find(&self, pid: u32, vpn: u32) -> (Option<usize>, Option<usize>) {
+        let mut found = (None, None);
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.vpn == vpn {
+                if e.global {
+                    found.1 = Some(i);
+                } else if e.pid == pid {
+                    found.0 = Some(i);
+                }
+            }
+        }
+        found
     }
 
     // Missing permission bits for `access`; 0 means the access is allowed.
@@ -134,13 +138,14 @@ impl Tlb {
     // if no global entry exists the private entry's fault flags are reported.
     pub(super) fn access(&self, pid: u32, vpn: u32, access: Access, kmode: bool) -> TlbAccess {
         let mut private_fault = None;
-        if let Some(i) = self.find_private(pid, vpn) {
+        let (private, global) = self.find(pid, vpn);
+        if let Some(i) = private {
             match Self::classify(self.entries[i].value, access, kmode) {
                 hit @ TlbAccess::Hit(_) => return hit,
                 TlbAccess::Fault(flags) => private_fault = Some(flags),
             }
         }
-        if let Some(i) = self.find_global(vpn) {
+        if let Some(i) = global {
             return Self::classify(self.entries[i].value, access, kmode);
         }
         TlbAccess::Fault(private_fault.unwrap_or(TLB_FAULT_ABSENT))
@@ -148,9 +153,8 @@ impl Tlb {
 
     // Raw entry value for tlbr, preferring the private mapping.
     pub fn read(&self, pid: u32, vpn: u32) -> Option<u32> {
-        self.find_private(pid, vpn)
-            .or_else(|| self.find_global(vpn))
-            .map(|i| self.entries[i].value)
+        let (private, global) = self.find(pid, vpn);
+        private.or(global).map(|i| self.entries[i].value)
     }
 
     // Insert or replace a mapping (tlbw), evicting at capacity.
@@ -158,11 +162,8 @@ impl Tlb {
         self.revision = self.revision.wrapping_add(1);
         self.changed = Some((vpn, None));
         let global = value & TLB_FLAG_GLOBAL != 0;
-        let existing = if global {
-            self.find_global(vpn)
-        } else {
-            self.find_private(pid, vpn)
-        };
+        let found = self.find(pid, vpn);
+        let existing = if global { found.1 } else { found.0 };
         let key = (global, if global { 0 } else { pid }, vpn);
         if !self.shadow.contains(&key) {
             if self.shadow.len() >= TLB_ENTRIES {

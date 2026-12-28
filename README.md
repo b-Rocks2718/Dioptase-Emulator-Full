@@ -33,8 +33,11 @@ Use `--sched` to change the scheduling of when cores run. Options are `free`, `r
 In unrestricted `free` runs, cores execute bursts of up to 512 instructions
 between interrupt polls. Traps, atomics, privileged instructions, exceptions,
 and every access to a device register end a burst; RAM and the VGA buffers are
-accessed within one. Core 0 advances the device clocks and services SD DMA
-and tick-driven audio at their tick boundaries.
+accessed within one. What a TLB miss needs is the exception to that: the miss
+itself, reads of control registers, TLB instructions and `rfe` stay inside the
+burst, which then ends only if `rfe` uncovers a latched interrupt. Core 0
+advances the device clocks and services SD DMA and tick-driven audio at their
+tick boundaries.
 Round-robin and random scheduling, a nonzero clock divider, cycle budgets,
 interrupt tracing, profiling, and the debugger use single-tick execution.
 

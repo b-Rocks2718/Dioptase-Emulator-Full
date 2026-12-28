@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::emulator::interrupts::TIMER_INTERRUPT_BIT;
-use crate::isa::{OP_ADD, OP_DIV, OP_MODU, OP_MUL, OP_SUBB, PAGE_BYTES};
+use crate::isa::{OP_ADD, OP_DIV, OP_LSL, OP_MODU, OP_MUL, OP_OR, OP_SUBB, OP_XOR, PAGE_BYTES};
 use crate::memory::{PIT_START, SD_INTERRUPT_BIT};
 use std::sync::mpsc;
 use std::thread;
@@ -25,6 +25,8 @@ const RFE: u32 = PRIV | (3 << 12);
 const TLB_WRITE: u32 = PRIV | (1 << 10) | (1 << 22) | (2 << 17);
 const TLB_INVALIDATE: u32 = PRIV | (2 << 10) | (2 << 17);
 const TLB_CLEAR: u32 = PRIV | (3 << 10);
+// crmv r6, tlba
+const READ_TLBA: u32 = PRIV | (1 << 12) | (1 << 10) | (6 << 22) | ((CREG_TLB as u32) << 17);
 
 // Two isolated machines with identical initialization. Cache state lives on
 // only one side and is deliberately kept between comparisons.
@@ -544,6 +546,8 @@ fn revoked_permissions_reach_the_suspended_user() {
     pair.one(HANDLER, HANDLER, TLB_WRITE);
     pair.one(HANDLER, HANDLER, RFE);
     pair.reg(3, 73);
+    // The burst runs on into the handler, and has to end there.
+    pair.write(HANDLER, HALT);
     pair.one(VIRTUAL_CODE + 4, CODE + 4, store);
     assert_eq!(pair.cpu.cregfile[CREG_TLBF], 2, "the page is read-only now");
     assert_eq!(memory.read_u32(DATA), 42, "the faulting store wrote nothing");
@@ -551,6 +555,7 @@ fn revoked_permissions_reach_the_suspended_user() {
     pair.reg(2, VIRTUAL_CODE);
     pair.one(HANDLER, HANDLER, TLB_WRITE);
     pair.one(HANDLER, HANDLER, RFE);
+    pair.write(HANDLER, HALT);
     pair.one(VIRTUAL_CODE + 4, CODE + 4, alu_word(OP_ADD, 0, 0, 0));
     assert_eq!(
         pair.cpu.cregfile[CREG_TLBF], 4,
@@ -585,6 +590,7 @@ fn eviction_and_pid_reach_the_suspended_user() {
         }
         pair.one(HANDLER, HANDLER, RFE);
         pair.reg(2, VIRTUAL_DATA);
+        pair.write(HANDLER, HALT);
         pair.one(VIRTUAL_CODE + 4, CODE + 4, load);
         assert_eq!(
             (pair.cpu.cregfile[CREG_TLBF], pair.cpu.pc),
@@ -747,7 +753,7 @@ fn code_changes_from_another_core_and_dma_are_visible() {
 }
 
 // A loop across two pages stays in one burst. Leaving for a page that cannot
-// be executed ends it, and the fault comes from the reference path.
+// be executed leads into the handler of the fault, still in the same burst.
 #[test]
 fn burst_follows_jumps_between_pages() {
     const PAGE: u32 = PAGE_BYTES as u32;
@@ -781,10 +787,143 @@ fn burst_follows_jumps_between_pages() {
         // that is not mapped.
         pair.write(CODE + PAGE + 4, jump(pages * PAGE / 4 - 2));
         pair.pc(VIRTUAL_CODE);
-        assert_eq!(pair.burst(), 4, "the burst ends with the last good page");
-        pair.burst();
+        assert_eq!(pair.burst(), 5, "four instructions and the fault");
         assert_eq!(pair.cpu.pc, HANDLER, "the fetch from the next page faults");
         assert_eq!(pair.cpu.cregfile[CREG_TLBF], fault);
+    }
+}
+
+// A user loop that touches a new page with every load, and a handler that maps
+// whatever is missing. The code page is private like the data pages, so the
+// refills push it out again and again. None of that may end a burst. (One that
+// happens to begin at a privileged instruction is a single tick, as always.)
+#[test]
+fn refills_do_not_end_a_burst() {
+    const TOP_BIT: u32 = 0x8000_0000;
+    const PAGE: u32 = PAGE_BYTES as u32;
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    for (i, word) in [
+        memory_word(OPC_MEM_WORD_ABS, true, 0, 0),
+        memory_word(OPC_MEM_WORD_ABS, false, 0, 4),
+        alu_word(OP_ADD, 2, 2, 5),
+        (OPC_BRANCH_IMM << 27) | (0u32.wrapping_sub(4) & 0x3F_FFFF),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pair.write(CODE + 4 * i as u32, word);
+    }
+    // Virtual page = physical page with the top bit set; r1 becomes the entry.
+    for (i, word) in [
+        READ_TLBA,
+        alu_word(OP_LSL, 6, 6, 7),
+        alu_word(OP_XOR, 1, 6, 8),
+        alu_word(OP_OR, 1, 1, 9),
+        PRIV | (1 << 10) | (1 << 22) | (6 << 17),
+        RFE,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        pair.write(HANDLER + 4 * i as u32, word);
+    }
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    pair.reg(2, VIRTUAL_DATA);
+    pair.reg(5, PAGE);
+    pair.reg(7, 12);
+    pair.reg(8, TOP_BIT);
+    pair.reg(9, USER_RWX);
+    pair.creg(CREG_PSR, 0);
+    pair.pc(VIRTUAL_CODE);
+    // Few enough to be done before the first audio sample is due.
+    let ticks: Vec<_> = (0..7).map(|_| pair.burst()).collect();
+    assert!(
+        ticks.iter().all(|&n| n == BURST_TICKS || n == 1),
+        "neither miss, refill nor rfe ends a burst: {ticks:?}"
+    );
+    assert!(ticks.iter().sum::<u32>() > 4 * BURST_TICKS, "{ticks:?}");
+    let loads = (pair.cpu.regfile[2] - VIRTUAL_DATA) / PAGE;
+    let misses = pair.cpu.handler_entries.len() as u32;
+    assert!(loads > 200, "a new page with every load: {loads}");
+    assert!(misses > loads + 10, "the code page is pushed out, too: {misses} for {loads} loads");
+    pair.memory(DATA, 128 * PAGE_BYTES);
+}
+
+// What was cached must be gone in the same burst: after an instruction that
+// drops the mapping, one that clears all of them, and one that replaces it.
+#[test]
+fn maintenance_inside_a_burst_reaches_the_next_access() {
+    for (change, ticks) in [(TLB_INVALIDATE, 4), (TLB_CLEAR, 4), (TLB_WRITE, 4)] {
+        let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+        let mut pair = Pair::new(&memory);
+        let load = |to: u32| (memory_word(OPC_MEM_WORD_ABS, true, 0, 0) & !(3 << 22)) | (to << 22);
+        pair.write(DATA, 0x1111);
+        pair.write(DATA + PAGE_BYTES as u32, 0x2222);
+        pair.map(0, VIRTUAL_DATA, DATA, USER_RWX);
+        pair.reg(1, (DATA + PAGE_BYTES as u32) | USER_RWX);
+        pair.reg(2, VIRTUAL_DATA);
+        for (i, word) in [alu_word(OP_ADD, 0, 0, 0), load(3), change, load(4), HALT].into_iter().enumerate() {
+            pair.write(CODE + 4 * i as u32, word);
+        }
+        assert_eq!(pair.burst(), ticks, "{change:#010x} does not end the burst");
+        let (seen, missed) = (pair.cpu.regfile[4], pair.cpu.pc == HANDLER);
+        assert_eq!(pair.cpu.regfile[3], 0x1111);
+        if change == TLB_WRITE {
+            assert_eq!((seen, missed), (0x2222, false), "the new page is read at once");
+        } else {
+            assert_eq!((seen, missed), (0, true), "the second load misses");
+        }
+    }
+}
+
+// An interrupt that was latched while the handler ran is due as soon as rfe
+// enables interrupts: not one user instruction may come first.
+#[test]
+fn latched_interrupt_comes_right_after_rfe() {
+    let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+    let mut pair = Pair::new(&memory);
+    pair.map(0, VIRTUAL_CODE, CODE, USER_RWX);
+    for word in 0..8 {
+        pair.write(CODE + 4 * word, alu_word(OP_ADD, 4, 4, 5));
+    }
+    pair.write(HANDLER, alu_word(OP_ADD, 0, 0, 0));
+    pair.write(HANDLER + 4, RFE);
+    pair.write(VEC_INTERRUPT_BASE * 4, HANDLER + 0x100);
+    pair.write(HANDLER + 0x100, HALT);
+    pair.reg(5, 1);
+    pair.creg(CREG_EPC, VIRTUAL_CODE);
+    pair.creg(CREG_ISR, TIMER_INTERRUPT_BIT);
+    pair.creg(CREG_IMR, TIMER_INTERRUPT_BIT);
+    pair.pc(HANDLER);
+    assert_eq!(pair.burst(), 2, "the burst ends with rfe");
+    pair.burst();
+    assert_eq!(pair.cpu.handler_entries, [(VEC_INTERRUPT_BASE, VIRTUAL_CODE)]);
+    assert_eq!(pair.cpu.regfile[4], 0, "no user instruction ran before it");
+}
+
+// Reading a control register is an ordinary instruction to a burst. The other
+// forms of crmv, an undefined register and a reserved form of rfe are not.
+#[test]
+fn control_register_reads_stay_in_the_burst() {
+    let crmv = |sub: u32, a: u32, b: u32| PRIV | (1 << 12) | (sub << 10) | (a << 22) | (b << 17);
+    let nop = alu_word(OP_ADD, 0, 0, 0);
+    for (word, ticks) in [
+        (crmv(1, 4, CREG_TLB as u32), 3),
+        (crmv(1, 0, CREG_ISR as u32), 3),
+        (crmv(1, 4, 10), 1),
+        (crmv(0, CREG_EFG as u32, 4), 1),
+        (RFE | (1 << 11), 2),
+    ] {
+        let memory = Arc::new(Memory::new(HashMap::new(), false, 3));
+        let mut pair = Pair::new(&memory);
+        pair.creg(CREG_TLB, 0x1234_5678);
+        pair.creg(CREG_ISR, 0x80);
+        for (i, word) in [nop, word, nop, HALT].into_iter().enumerate() {
+            pair.write(CODE + 4 * i as u32, word);
+        }
+        assert_eq!(pair.burst(), ticks, "{word:#010x}");
+        pair.burst();
     }
 }
 
